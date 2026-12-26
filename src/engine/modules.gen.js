@@ -58,6 +58,26 @@ const ROLES = ["step", "quality", "hold", "decision", "rework", "terminal"];
 // Parse untrusted JSON into a Workflow. Structural problems come back as a
 // list of clear, line-referenced messages; a clean parse also passes the
 // Phase 0 validator (errors fold in, warnings are allowed through).
+// What the author declares beyond the drawing: loop caps (state -> passes) and
+// dependencies (state -> states it needs finished first). Unknown states and
+// malformed values are dropped.
+function readMeta(m, ids) {
+    if (!(0, schema_1.isObj)(m))
+        return null;
+    const caps = {}, dependsOn = {};
+    if ((0, schema_1.isObj)(m["caps"]))
+        for (const k of Object.keys(m["caps"]))
+            if (ids.has(k) && Number.isInteger(m["caps"][k]) && m["caps"][k] >= 0)
+                caps[k] = m["caps"][k];
+    if ((0, schema_1.isObj)(m["dependsOn"]))
+        for (const k of Object.keys(m["dependsOn"]))
+            if (ids.has(k)) {
+                const l = (0, schema_1.strArray)(m["dependsOn"][k]).filter((x) => ids.has(x) && x !== k);
+                if (l.length)
+                    dependsOn[k] = l;
+            }
+    return Object.keys(caps).length || Object.keys(dependsOn).length ? { caps, dependsOn } : null;
+}
 function parseWorkflow(json) {
     const e = [];
     if (!(0, schema_1.isObj)(json))
@@ -149,6 +169,9 @@ function parseWorkflow(json) {
         accepts: (0, schema_1.strArray)(json["accepts"]),
         rejects: (0, schema_1.strArray)(json["rejects"]),
     };
+    const meta = readMeta(json["meta"], new Set(states.map((x) => x.id)));
+    if (meta)
+        wf.meta = meta;
     const structural = (0, core_1.validate)(wf).filter((x) => x.level === "error");
     if (structural.length)
         return { ok: false, errors: structural.map((x) => x.msg) };
@@ -280,6 +303,9 @@ exports.tkey = void 0;
 exports.deltaMap = deltaMap;
 exports.termSig = termSig;
 exports.reachable = reachable;
+exports.mergeStates = mergeStates;
+exports.dropStates = dropStates;
+exports.capMachine = capMachine;
 const tkey = (from, on) => from + "::" + on;
 exports.tkey = tkey;
 // (from::on) -> to, for a deterministic workflow.
@@ -293,6 +319,39 @@ function deltaMap(wf) {
 function termSig(wf, id) {
     const s = wf.states.find((x) => x.id === id);
     return (s === null || s === void 0 ? void 0 : s.accept) ? "A" : (s === null || s === void 0 ? void 0 : s.reject) ? "R" : "N";
+}
+// The machine with `drops` folded into `keep` (for states already shown equivalent).
+function mergeStates(wf, keep, drops) {
+    const D = new Set(drops);
+    return { ...wf,
+        states: wf.states.filter((s) => !D.has(s.id)),
+        transitions: wf.transitions.filter((t) => !D.has(t.from)).map((t) => (D.has(t.to) ? { ...t, to: keep } : t)) };
+}
+// The machine without `ids` and the transitions that touch them.
+function dropStates(wf, ids) {
+    const D = new Set(ids);
+    return { ...wf, states: wf.states.filter((s) => !D.has(s.id)), transitions: wf.transitions.filter((t) => !D.has(t.from) && !D.has(t.to)) };
+}
+// The capped machine: one copy of the workflow per pass used. The edges in
+// `edges` lead to the next copy, and are absent from the last one.
+// base[id] gives the original state of a copy.
+function capMachine(wf, edges, cap) {
+    const cut = new Set(edges.map((e) => e.from + "::" + e.on));
+    const id = (q, i) => q + "#" + i;
+    const states = [], transitions = [], base = {};
+    for (let i = 0; i <= cap; i++) {
+        for (const s of wf.states) {
+            states.push({ ...s, id: id(s.id, i), initial: i === 0 && s.id === wf.initial });
+            base[id(s.id, i)] = s.id;
+        }
+        for (const t of wf.transitions) {
+            if (!cut.has(t.from + "::" + t.on))
+                transitions.push({ ...t, from: id(t.from, i), to: id(t.to, i) });
+            else if (i < cap)
+                transitions.push({ ...t, from: id(t.from, i), to: id(t.to, i + 1) });
+        }
+    }
+    return { machine: { ...wf, states, transitions, initial: id(wf.initial, 0) }, base };
 }
 // The set of states reachable from the initial state (BFS).
 function reachable(wf) {
@@ -393,8 +452,11 @@ const bisim_1 = require("../bisim");
 const spotDuplicates = (wf) => {
     const out = [];
     const cls = (0, bisim_1.classesOf)(wf);
+    const reach = (0, util_1.reachable)(wf);
     const byClass = new Map();
     for (const [id, c] of cls) {
+        if (!reach.has(id))
+            continue; // a dead step is reported as dead, not also as a duplicate
         const arr = byClass.get(c);
         if (arr)
             arr.push(id);
@@ -410,9 +472,9 @@ const spotDuplicates = (wf) => {
             detail: group.join(", ") + " have identical futures.",
             obligation: { kind: "states_equivalent", a: group[0], b: group[1] },
             witness: { kind: "bisimulation", pairs: (0, bisim_1.cliquePairs)(group) },
+            act: { kind: "merge", group },
         });
     }
-    const reach = (0, util_1.reachable)(wf);
     for (const s of wf.states) {
         if (!reach.has(s.id))
             out.push({
@@ -421,6 +483,7 @@ const spotDuplicates = (wf) => {
                 detail: s.id + " cannot be reached from the initial state.",
                 obligation: { kind: "unreachable", state: s.id },
                 witness: { kind: "reach_set", reachable: [...reach] },
+                act: { kind: "delete", state: s.id },
             });
     }
     return out;
@@ -432,25 +495,69 @@ __PL.define("packages/core/src/tools/zoomOut.ts", function(require,exports,modul
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.zoomOut = void 0;
-const ORDER = ["step", "quality", "hold", "decision", "rework", "terminal"];
-const zoomOut = (wf) => {
-    const blockOf = {};
-    for (const s of wf.states)
-        blockOf[s.id] = ORDER.indexOf(s.role);
-    const blocks = ORDER.map((_, i) => wf.states.filter((s) => blockOf[s.id] === i).map((s) => s.id));
-    return [
-        {
-            tool: "zoom_out",
-            title: "Roll up into " + blocks.filter((b) => b.length > 0).length + " stages",
-            detail: "Group states by role; valid only if no step escapes its stage.",
-            obligation: { kind: "partition_has_sp", blocks },
-            witness: { kind: "sp_blocks", blockOf },
-        },
-    ];
+const util_1 = require("../util");
+// A stage view groups the steps and hides the events that stay inside a stage.
+// It is worth showing only if it is EXACT: every history of the stage picture
+// is the summary of a real history, and the other way round. The author's own
+// grouping is tested first. Then a grouping is searched for by joining
+// neighbouring stages, asking the checker about each join.
+const zoomOut = (wf, check, opts) => {
+    const out = [];
+    const n = wf.states.length;
+    const label = new Map(wf.states.map((s) => [s.id, s.label]));
+    const propose = (title, detail, blocks) => ({ tool: "zoom_out", title, detail, obligation: { kind: "stage_view", blocks }, witness: { kind: "none" }, act: { kind: "stages", blocks } });
+    for (const g of (opts && opts.groupings) || []) {
+        const by = new Map();
+        let complete = true;
+        for (const s of wf.states) {
+            const b = g.blockOf[s.id];
+            if (!b)
+                complete = false;
+            else if (by.has(b))
+                by.get(b).push(s.id);
+            else
+                by.set(b, [s.id]);
+        }
+        if (complete && by.size > 1 && by.size < n)
+            out.push(propose("Show " + g.name + " as " + by.size + " stages", "Stages: " + [...by.keys()].join(", ") + ".", [...by.values()]));
+    }
+    if (out.some((p) => check(wf, p.obligation, p.witness).ok))
+        return out;
+    const live = (0, util_1.reachable)(wf);
+    const ending = new Set(wf.states.filter((s) => s.accept || s.reject).map((s) => s.id));
+    let blocks = wf.states.map((s) => [s.id]);
+    const target = Math.max(4, Math.ceil(live.size / 2.5));
+    const count = () => blocks.filter((b) => live.has(b[0])).length;
+    while (count() > target) {
+        const at = new Map();
+        blocks.forEach((b, i) => b.forEach((q) => at.set(q, i)));
+        const tried = new Set(), cand = [];
+        for (const t of wf.transitions) {
+            const i = at.get(t.from), j = at.get(t.to), key = Math.min(i, j) + "," + Math.max(i, j);
+            if (i === j || tried.has(key) || !live.has(t.from) || ending.has(t.to))
+                continue;
+            tried.add(key);
+            cand.push([i, j]);
+        }
+        cand.sort((a, b) => blocks[a[0]].length + blocks[a[1]].length - blocks[b[0]].length - blocks[b[1]].length);
+        let next = null;
+        for (const [i, j] of cand) {
+            const trial = blocks.map((b, k) => (k === i ? b.concat(blocks[j]) : b)).filter((_, k) => k !== j);
+            if (check(wf, { kind: "stage_view", blocks: trial }, { kind: "none" }).ok) {
+                next = trial;
+                break;
+            }
+        }
+        if (!next)
+            break;
+        blocks = next;
+    }
+    if (blocks.length < n)
+        out.push(propose("Show as " + count() + " stages", "Stages that join steps: " + blocks.filter((b) => b.length > 1).map((b) => b.map((q) => label.get(q)).join(" + ")).join("; ") + ". The other steps stand alone.", blocks));
+    return out;
 };
 exports.zoomOut = zoomOut;
-
-}, {"../ir":"packages/core/src/ir.ts","./types":"packages/core/src/tools/types.ts"});
+}, {"../util":"packages/core/src/util.ts","../ir":"packages/core/src/ir.ts","./types":"packages/core/src/tools/types.ts"});
 __PL.define("packages/core/src/tools/findLoops.ts", function(require,exports,module){
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
@@ -503,41 +610,102 @@ function sccs(wf) {
             strong(s.id);
     return out;
 }
-const findLoops = (wf) => {
-    var _a;
-    const meta = wf.meta;
-    const caps = (_a = meta === null || meta === void 0 ? void 0 : meta.caps) !== null && _a !== void 0 ? _a : {};
+// Heights of the states over `edges` (longest path), or null if they form a cycle.
+function heights(ids, edges) {
+    const adj = new Map(ids.map((q) => [q, []]));
+    for (const t of edges)
+        adj.get(t.from).push(t.to);
+    const h = {}, busy = new Set();
+    const visit = (q) => {
+        if (h[q] !== undefined)
+            return true;
+        if (busy.has(q))
+            return false;
+        busy.add(q);
+        let m = 0;
+        for (const r of adj.get(q)) {
+            if (!visit(r))
+                return false;
+            m = Math.max(m, h[r] + 1);
+        }
+        busy.delete(q);
+        h[q] = m;
+        return true;
+    };
+    return ids.every(visit) ? h : null;
+}
+// A shortest event sequence that leads from some state back to itself.
+function someCycle(ids, edges) {
+    let best = null;
+    for (const s of ids) {
+        const seen = new Set(), queue = [[s, []]];
+        while (queue.length) {
+            const [q, w] = queue.shift();
+            if (best && w.length >= best.word.length)
+                break;
+            for (const t of edges) {
+                if (t.from !== q)
+                    continue;
+                if (t.to === s) {
+                    if (!best || w.length + 1 < best.word.length)
+                        best = { state: s, word: w.concat(t.on) };
+                }
+                else if (!seen.has(t.to)) {
+                    seen.add(t.to);
+                    queue.push([t.to, w.concat(t.on)]);
+                }
+            }
+        }
+    }
+    return best;
+}
+const REWORK_FIRST = ["rework", "hold", "quality", "decision", "step", "terminal"];
+// The transitions to count: one that every cycle uses if there is one, preferably
+// leaving a rework or hold step; otherwise a set that together cuts every cycle.
+function cutEdges(wf, ids, edges) {
+    const role = new Map(wf.states.map((s) => [s.id, REWORK_FIRST.indexOf(s.role)]));
+    const order = edges.slice().sort((a, b) => role.get(a.from) - role.get(b.from));
+    for (const t of order)
+        if (heights(ids, edges.filter((e) => e !== t)))
+            return [t];
+    let cut = edges.slice();
+    for (const t of order.slice().reverse()) {
+        const smaller = cut.filter((e) => e !== t);
+        if (heights(ids, edges.filter((e) => !smaller.includes(e))))
+            cut = smaller;
+    }
+    return cut;
+}
+const findLoops = (wf, _check, opts) => {
+    const caps = (wf.meta && wf.meta.caps) || {};
     const out = [];
     for (const comp of sccs(wf)) {
-        const head = comp[0];
-        if (head === undefined)
+        const scc = comp.slice().reverse();
+        const inside = new Set(scc);
+        const edges = wf.transitions.filter((t) => inside.has(t.from) && inside.has(t.to));
+        if (!edges.length)
             continue;
-        const selfLoop = wf.transitions.some((t) => t.from === head && t.to === head);
-        if (comp.length < 2 && !selfLoop)
-            continue;
-        const cap = caps[head];
-        if (cap !== undefined) {
-            const rank = {};
-            comp.forEach((id, i) => {
-                rank[id] = comp.length - i;
-            });
-            out.push({
-                tool: "find_loops",
-                title: "Rework loop capped at " + cap + " passes",
-                detail: "States " + comp.join(", ") + " form a bounded loop.",
-                obligation: { kind: "loop_terminates", scc: comp, cap },
-                witness: { kind: "ranking", rank },
-            });
-        }
-        else {
+        const declared = scc.filter((q) => caps[q] !== undefined).map((q) => caps[q]);
+        const cap = declared.length ? Math.min(...declared) : (opts && opts.cap) !== undefined ? opts.cap : 2;
+        const cut = cutEdges(wf, scc, edges);
+        const names = cut.map((t) => t.on).join(", ");
+        if (!declared.length)
             out.push({
                 tool: "find_loops",
                 title: "Unbounded rework loop",
-                detail: "States " + comp.join(", ") + " can cycle with no progress measure.",
-                obligation: { kind: "loop_terminates", scc: comp, cap: Infinity },
-                witness: { kind: "ranking", rank: {} },
+                detail: "Steps " + scc.join(", ") + " can repeat without limit.",
+                obligation: { kind: "loop_terminates", scc },
+                witness: { kind: "cycle", ...someCycle(scc, edges) },
+                act: { kind: "loop", scc },
             });
-        }
+        out.push({
+            tool: "find_loops",
+            title: (declared.length ? "Loop limit holds: at most " : "Cap the loop at ") + cap + (cap === 1 ? " pass" : " passes") + " through " + names,
+            detail: "Every cycle uses " + names + ". Counting it and stopping after " + cap + " makes the rework end.",
+            obligation: { kind: "capped_loop_terminates", scc, edges: cut.map((t) => ({ from: t.from, on: t.on })), cap },
+            witness: { kind: "ranking", rank: heights(scc, edges.filter((e) => !cut.includes(e))) || {} },
+            act: { kind: "cap", scc, edges: cut, cap, declared: declared.length > 0 },
+        });
     }
     return out;
 };
@@ -548,36 +716,33 @@ __PL.define("packages/core/src/tools/runInParallel.ts", function(require,exports
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.runInParallel = void 0;
-// Conservative: two quality states with no edge between them and a common
-// successor are proposed as independent streams. Lemma checks independence.
-const runInParallel = (wf) => {
-    const q = wf.states.filter((s) => s.role === "quality").map((s) => s.id);
-    const succ = (id) => wf.transitions.filter((t) => t.from === id).map((t) => t.to);
-    const between = (x, y) => wf.transitions.some((t) => (t.from === x && t.to === y) || (t.from === y && t.to === x));
-    for (let i = 0; i < q.length; i++) {
-        for (let j = i + 1; j < q.length; j++) {
-            const x = q[i];
-            const y = q[j];
-            if (between(x, y))
-                continue;
-            const join = succ(x).find((s) => succ(y).includes(s));
-            if (join === undefined)
-                continue;
-            return [
-                {
-                    tool: "run_in_parallel",
-                    title: "Run " + x + " and " + y + " in parallel",
-                    detail: x + " and " + y + " are independent and both reach " + join + ".",
-                    obligation: { kind: "independent_streams", p: [x], q: [y], join },
-                    witness: { kind: "streams", p: [x], q: [y], join },
-                },
-            ];
-        }
+// Two steps can overlap if one simply follows the other and the later step does
+// not need the earlier one. The drawing alone cannot show that: two arrows out
+// of one step are a CHOICE, not parallel work. So the later step must say what
+// it does depend on, and the earlier step must not be among it.
+const runInParallel = (wf, check) => {
+    const label = new Map(wf.states.map((s) => [s.id, s.label]));
+    const out = [], used = new Set();
+    for (const t of wf.transitions) {
+        if (used.has(t.from) || used.has(t.to))
+            continue;
+        const obligation = { kind: "steps_may_overlap", first: t.from, second: t.to };
+        if (!check(wf, obligation, { kind: "none" }).ok)
+            continue;
+        used.add(t.from);
+        used.add(t.to);
+        out.push({
+            tool: "run_in_parallel",
+            title: "Overlap " + label.get(t.from) + " and " + label.get(t.to),
+            detail: t.to + " directly follows " + t.from + ", but its declared dependencies do not include it.",
+            obligation,
+            witness: { kind: "none" },
+            act: { kind: "overlap", first: t.from, second: t.to },
+        });
     }
-    return [];
+    return out;
 };
 exports.runInParallel = runInParallel;
-
 }, {"../ir":"packages/core/src/ir.ts","./types":"packages/core/src/tools/types.ts"});
 __PL.define("packages/core/src/analyse.ts", function(require,exports,module){
 "use strict";
@@ -588,16 +753,18 @@ const zoomOut_1 = require("./tools/zoomOut");
 const findLoops_1 = require("./tools/findLoops");
 const runInParallel_1 = require("./tools/runInParallel");
 const ANALYSERS = [spotDuplicates_1.spotDuplicates, zoomOut_1.zoomOut, findLoops_1.findLoops, runInParallel_1.runInParallel];
-function analyse(wf, check) {
+// opts: { groupings: [{ name, blockOf }], cap } (both optional)
+function analyse(wf, check, opts) {
     const findings = [];
     for (const run of ANALYSERS) {
-        for (const p of run(wf)) {
+        for (const p of run(wf, check, opts)) {
             const verdict = check(wf, p.obligation, p.witness); // Lemma disposes
             findings.push({
                 tool: p.tool,
                 title: p.title,
                 detail: p.detail,
                 verdict,
+                act: p.act,
                 provenance: verdict.ok ? "certified" : "refuted",
             });
         }
@@ -846,7 +1013,7 @@ var __exportStar = (this && this.__exportStar) || function(m, exports) {
     for (var p in m) if (p !== "default" && !Object.prototype.hasOwnProperty.call(exports, p)) __createBinding(exports, m, p);
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.goldenCost = exports.renderLedger = exports.whatIf = exports.expectedCost = exports.expectedVisits = exports.solveLinear = void 0;
+exports.priceFindings = exports.completion = exports.goldenCost = exports.renderLedger = exports.whatIf = exports.expectedCost = exports.expectedVisits = exports.solveLinear = void 0;
 __exportStar(require("./types"), exports);
 var solve_1 = require("./solve");
 Object.defineProperty(exports, "solveLinear", { enumerable: true, get: function () { return solve_1.solveLinear; } });
@@ -855,12 +1022,15 @@ Object.defineProperty(exports, "expectedVisits", { enumerable: true, get: functi
 var expectedCost_1 = require("./expectedCost");
 Object.defineProperty(exports, "expectedCost", { enumerable: true, get: function () { return expectedCost_1.expectedCost; } });
 Object.defineProperty(exports, "whatIf", { enumerable: true, get: function () { return expectedCost_1.whatIf; } });
+Object.defineProperty(exports, "completion", { enumerable: true, get: function () { return chain_1.completion; } });
+var price_1 = require("./price");
+Object.defineProperty(exports, "priceFindings", { enumerable: true, get: function () { return price_1.priceFindings; } });
 var report_1 = require("./report");
 Object.defineProperty(exports, "renderLedger", { enumerable: true, get: function () { return report_1.renderLedger; } });
 var goldenCost_1 = require("./fixtures/goldenCost");
 Object.defineProperty(exports, "goldenCost", { enumerable: true, get: function () { return goldenCost_1.goldenCost; } });
 
-}, {"./types":"packages/cost/src/types.ts","./solve":"packages/cost/src/solve.ts","./chain":"packages/cost/src/chain.ts","./expectedCost":"packages/cost/src/expectedCost.ts","./report":"packages/cost/src/report.ts","./fixtures/goldenCost":"packages/cost/src/fixtures/goldenCost.ts"});
+}, {"./types":"packages/cost/src/types.ts","./solve":"packages/cost/src/solve.ts","./chain":"packages/cost/src/chain.ts","./expectedCost":"packages/cost/src/expectedCost.ts","./price":"packages/cost/src/price.ts","./report":"packages/cost/src/report.ts","./fixtures/goldenCost":"packages/cost/src/fixtures/goldenCost.ts"});
 __PL.define("packages/cost/src/types.ts", function(require,exports,module){
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
@@ -909,6 +1079,21 @@ __PL.define("packages/cost/src/chain.ts", function(require,exports,module){
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.expectedVisits = expectedVisits;
+exports.completion = completion;
+// The share of cases that reach a declared ending, or null if the chain diverges.
+function completion(wf, model) {
+    const { converged, visits } = expectedVisits(wf, model);
+    if (!converged)
+        return null;
+    const ends = new Set(wf.states.filter((s) => s.accept || s.reject).map((s) => s.id));
+    if (ends.has(wf.initial))
+        return 1;
+    let p = 0;
+    for (const t of wf.transitions)
+        if (ends.has(t.to))
+            p += (visits[t.from] || 0) * (model.branchProb[t.from + "::" + t.on] || 0);
+    return Math.min(1, p);
+}
 const solve_1 = require("./solve");
 // Treat the workflow as an absorbing Markov chain (terminals absorb). The
 // expected-visit vector v solves v = e0 + vQ, i.e. (I - Q)^T v = e0. Solving
@@ -993,6 +1178,90 @@ function whatIf(wf, base, override) {
 }
 
 }, {"@plumbline/core":"packages/core/src/index.ts","./types":"packages/cost/src/types.ts","./chain":"packages/cost/src/chain.ts"});
+__PL.define("packages/cost/src/price.ts", function(require,exports,module){
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.priceFindings = priceFindings;
+const core_1 = require("@plumbline/core");
+const chain_1 = require("./chain");
+const round = (x) => Math.round(x * 100) / 100;
+const money = (x) => "$" + Math.round(x).toLocaleString("en-US");
+// Expected cost, minutes and completion share of one case.
+function measure(wf, model, time) {
+    const { converged, visits } = (0, chain_1.expectedVisits)(wf, model);
+    if (!converged)
+        return null;
+    let cost = 0, minutes = 0;
+    for (const q of Object.keys(visits)) {
+        cost += visits[q] * (model.stepCost[q] || 0);
+        minutes += visits[q] * (time[q] || 0);
+    }
+    return { cost, minutes, visits, completion: (0, chain_1.completion)(wf, model) };
+}
+// Price each CERTIFIED finding as the difference between the machine before and
+// after the change. Merges are applied one after another, so their savings add
+// up. A cap changes which cases finish, so it is reported as a trade-off and is
+// never counted as a saving. Refuted findings are worth nothing.
+function priceFindings(wf, model, findings, time) {
+    time = time || {};
+    const base = measure(wf, model, time);
+    let cur = wf, at = base;
+    const items = findings.map((f) => {
+        const item = { ...f, cost: 0, minutes: 0, tradeoff: null };
+        const a = f.act;
+        if (f.provenance !== "certified" || !a)
+            return item;
+        if (!base) {
+            if (a.kind !== "stages")
+                item.detail += " It cannot be priced, because some cases never end under the given branch odds.";
+            if (a.kind !== "cap")
+                return item;
+        }
+        if (a.kind === "merge" || a.kind === "delete") {
+            const c = (q) => model.stepCost[q] || 0;
+            let next;
+            if (a.kind === "merge") {
+                const keep = a.group.includes(wf.initial) ? wf.initial : a.group.slice().sort((x, y) => c(x) - c(y))[0];
+                const drop = a.group.filter((q) => q !== keep);
+                item.act = { ...a, keep, drop };
+                item.detail += " Keep " + keep + " and retire " + drop.join(", ") + ".";
+                next = (0, core_1.mergeStates)(cur, keep, drop);
+            }
+            else {
+                next = (0, core_1.dropStates)(cur, [a.state]);
+                item.detail += " No case reaches it, so removing it tidies the map but saves nothing per case.";
+            }
+            const m = measure(next, model, time);
+            item.cost = round(at.cost - m.cost);
+            item.minutes = round(at.minutes - m.minutes);
+            cur = next;
+            at = m;
+        }
+        else if (a.kind === "overlap") {
+            item.minutes = round((base.visits[a.first] || 0) * Math.min(time[a.first] || 0, time[a.second] || 0));
+        }
+        else if (a.kind === "cap") {
+            const { machine, base: of } = (0, core_1.capMachine)(wf, a.edges, a.cap);
+            const stepCost = {}, minutes = {}, branchProb = {};
+            for (const q of Object.keys(of)) {
+                stepCost[q] = model.stepCost[of[q]] || 0;
+                minutes[q] = time[of[q]] || 0;
+            }
+            for (const t of machine.transitions)
+                branchProb[t.from + "::" + t.on] = model.branchProb[of[t.from] + "::" + t.on] || 0;
+            const m = measure(machine, { stepCost, branchProb }, minutes);
+            if (m) {
+                item.tradeoff = { costBefore: base ? round(base.cost) : null, costAfter: round(m.cost), completionBefore: base ? base.completion : null, completionAfter: m.completion };
+                item.detail += " Expected cost per case: " + (base ? money(base.cost) + " without the cap, " : "") + money(m.cost) + " with it. But " +
+                    Math.round(m.completion * 100) + "% of cases then reach an ending" + (base ? ", against " + Math.round(base.completion * 100) + "% before" : "") + "; the rest need another way out.";
+            }
+        }
+        return item;
+    });
+    return { base: base && { cost: round(base.cost), minutes: round(base.minutes), completion: base.completion }, items };
+}
+
+}, {"@plumbline/core":"packages/core/src/index.ts","./chain":"packages/cost/src/chain.ts"});
 __PL.define("packages/cost/src/report.ts", function(require,exports,module){
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
@@ -1106,11 +1375,14 @@ const cost_1 = require("@plumbline/cost");
 // The whole engine on a supplied workflow: validate (Phase 0), analyse and
 // certify (Phase 1), then cost (Phase 2). The checker is injected, so io never
 // depends on the trusted kernel.
-function runPipeline(wf, model, check) {
+// opts: { time, groupings, cap } (optional). The findings carry their price, so
+// the report and the savings cards show the same thing.
+function runPipeline(wf, model, check, opts) {
+    const priced = (0, cost_1.priceFindings)(wf, model, (0, core_1.analyse)(wf, check, opts), opts && opts.time);
     return {
         workflow: wf.name,
         validation: (0, core_1.validate)(wf),
-        findings: (0, core_1.analyse)(wf, check),
+        findings: priced.items,
         cost: (0, cost_1.expectedCost)(wf, model),
     };
 }
@@ -1132,7 +1404,7 @@ exports.VERSION = void 0;
 exports.check = check;
 const core_1 = require("@plumbline/core");
 const hash_1 = require("./hash");
-exports.VERSION = "lemma-ref@0.1.0";
+exports.VERSION = "lemma-ref@0.2.0";
 const pk = (a, b) => (a < b ? a + "|" + b : b + "|" + a);
 function certify(ob, w) {
     return { ok: true, certificate: { obligation: ob, checkedBy: exports.VERSION, witnessHash: (0, hash_1.hash)(w) } };
@@ -1141,19 +1413,54 @@ function refute(ob, trace, detail) {
     return { ok: false, counterexample: { obligation: ob, trace, detail } };
 }
 // Lemma re-verifies a supplied witness. Checking is cheap and conservative;
-// finding the witness was the analyser's (untrusted) job.
+// finding the witness was the analyser's (untrusted) job. The kernel reads the
+// machine itself and does not call the analysers' search routines.
 function check(wf, ob, w) {
+    const seen = new Set();
+    for (const t of wf.transitions) {
+        const k = JSON.stringify([t.from, t.on]);
+        if (seen.has(k))
+            return refute(ob, [t.on], "the machine is not deterministic: " + t.from + " has two moves on " + t.on);
+        seen.add(k);
+    }
+    w = w || { kind: "none" };
     switch (ob.kind) {
         case "states_equivalent": return checkBisim(wf, w, ob, ob.a, ob.b);
         case "unreachable": return checkReach(wf, w, ob);
         case "partition_has_sp": return checkSP(wf, w, ob);
-        case "independent_streams": return checkIndependent(wf, w, ob);
+        case "stage_view": return checkStageView(wf, w, ob);
+        case "steps_may_overlap": return checkOverlap(wf, w, ob);
         case "loop_terminates": return checkRanking(wf, w, ob);
-        default: {
-            const _exhaustive = ob;
-            return refute(_exhaustive, [], "unknown obligation");
-        }
+        case "capped_loop_terminates": return checkCap(wf, w, ob);
+        default: return refute(ob, [], "unknown obligation");
     }
+}
+const letters = (wf) => [...new Set([...wf.alphabet, ...wf.transitions.map((t) => t.on)])];
+// Read blocks as a partition of the states; null if they are not one.
+function readBlocks(wf, blocks) {
+    const at = new Map();
+    let i = 0;
+    for (const b of blocks || []) {
+        if (!b.length)
+            continue;
+        for (const q of b) {
+            if (at.has(q))
+                return null;
+            at.set(q, i);
+        }
+        i++;
+    }
+    return at.size === wf.states.length && wf.states.every((s) => at.has(s.id)) ? at : null;
+}
+function closure(from, step) {
+    const seen = new Set([from]), stack = [from];
+    while (stack.length)
+        for (const n of step(stack.pop()))
+            if (!seen.has(n)) {
+                seen.add(n);
+                stack.push(n);
+            }
+    return seen;
 }
 function checkBisim(wf, w, ob, a, b) {
     if (w.kind !== "bisimulation")
@@ -1163,10 +1470,11 @@ function checkBisim(wf, w, ob, a, b) {
     if (!related(a, b))
         return refute(ob, [], "witness omits the claimed pair " + a + ", " + b);
     const d = (0, core_1.deltaMap)(wf);
+    const sigma = letters(wf);
     for (const [x, y] of w.pairs) {
         if ((0, core_1.termSig)(wf, x) !== (0, core_1.termSig)(wf, y))
             return refute(ob, [], "terminal status differs: " + x + " vs " + y);
-        for (const s of wf.alphabet) {
+        for (const s of sigma) {
             const tx = d.get(x + "::" + s);
             const ty = d.get(y + "::" + s);
             if ((tx === undefined) !== (ty === undefined))
@@ -1177,74 +1485,152 @@ function checkBisim(wf, w, ob, a, b) {
     }
     return certify(ob, w);
 }
+// A set that holds the start and is closed under every move contains all
+// reachable states; so a state outside it is dead.
 function checkReach(wf, w, ob) {
     if (w.kind !== "reach_set")
         return refute(ob, [], "expected a reach_set witness");
-    if (ob.kind !== "unreachable")
-        return refute(ob, [], "wrong obligation");
-    const truth = (0, core_1.reachable)(wf);
-    const claimed = new Set(w.reachable);
-    for (const s of truth)
-        if (!claimed.has(s))
-            return refute(ob, [], "witness misses reachable " + s);
-    if (claimed.has(ob.state))
-        return refute(ob, [], ob.state + " is actually reachable");
+    if (!wf.states.some((s) => s.id === ob.state))
+        return refute(ob, [], "no such state: " + ob.state);
+    const S = new Set(w.reachable);
+    if (!S.has(wf.initial))
+        return refute(ob, [], "the set omits the initial state");
+    for (const t of wf.transitions)
+        if (S.has(t.from) && !S.has(t.to))
+            return refute(ob, [t.on], "the set is not closed: " + t.from + " moves to " + t.to);
+    if (S.has(ob.state))
+        return refute(ob, [], ob.state + " is not outside the reachable set");
     return certify(ob, w);
 }
+// Strong congruence: states in one block make the same moves, into the same
+// blocks. Comparing only the moves that BOTH make is not enough (Paper 1, 4.3).
 function checkSP(wf, w, ob) {
-    if (w.kind !== "sp_blocks")
-        return refute(ob, [], "expected an sp_blocks witness");
-    const blk = w.blockOf;
+    const blk = readBlocks(wf, ob.blocks);
+    if (!blk)
+        return refute(ob, [], "the blocks are not a partition of the states");
     const d = (0, core_1.deltaMap)(wf);
-    for (const t of wf.transitions) {
-        const fromBlk = blk[t.from];
-        for (const u of wf.states) {
-            if (blk[u.id] !== fromBlk)
-                continue;
-            const tu = d.get(u.id + "::" + t.on);
-            if (tu === undefined)
-                continue;
-            if (blk[tu] !== blk[t.to])
-                return refute(ob, [t.on], "stage escapes on " + t.on);
+    const sigma = letters(wf);
+    const first = new Map();
+    for (const s of wf.states) {
+        const r = first.get(blk.get(s.id));
+        if (r === undefined) {
+            first.set(blk.get(s.id), s.id);
+            continue;
+        }
+        for (const a of sigma) {
+            const x = d.get(r + "::" + a), y = d.get(s.id + "::" + a);
+            if ((x === undefined) !== (y === undefined))
+                return refute(ob, [a], "only one of " + r + ", " + s.id + " moves on " + a);
+            if (x !== undefined && blk.get(x) !== blk.get(y))
+                return refute(ob, [a], r + " and " + s.id + " move to different blocks on " + a);
         }
     }
     return certify(ob, w);
 }
-function checkIndependent(wf, w, ob) {
-    if (w.kind !== "streams")
-        return refute(ob, [], "expected a streams witness");
-    if (ob.kind !== "independent_streams")
-        return refute(ob, [], "wrong obligation");
-    const P = new Set(w.p);
-    const Q = new Set(w.q);
-    for (const x of w.p)
-        if (Q.has(x))
-            return refute(ob, [], "streams overlap at " + x);
-    for (const t of wf.transitions) {
-        if (P.has(t.from) && Q.has(t.to))
-            return refute(ob, [t.on], "dependency " + t.from + " -> " + t.to);
-        if (Q.has(t.from) && P.has(t.to))
-            return refute(ob, [t.on], "dependency " + t.from + " -> " + t.to);
+// Exact stage view (Paper 1, Theorem 6.2). An event is internal if it never
+// leaves a stage. From every reachable state, internal events alone must lead to
+// a place where each exit of its stage is possible, and to an ending of each
+// kind that its stage contains.
+function checkStageView(wf, w, ob) {
+    const blk = readBlocks(wf, ob.blocks);
+    if (!blk)
+        return refute(ob, [], "the stages are not a partition of the states");
+    const n = new Set(blk.values()).size;
+    if (n < 2 || n === wf.states.length)
+        return refute(ob, [], "the grouping is trivial");
+    const visible = new Set(wf.transitions.filter((t) => blk.get(t.from) !== blk.get(t.to)).map((t) => t.on));
+    const from = new Map(wf.states.map((s) => [s.id, []]));
+    for (const t of wf.transitions)
+        from.get(t.from).push(t);
+    const live = closure(wf.initial, (q) => from.get(q).map((t) => t.to));
+    const label = new Map(wf.states.map((s) => [s.id, s.label || s.id]));
+    const exits = new Map(), ends = new Map();
+    for (const q of live) {
+        const b = blk.get(q);
+        if (!exits.has(b)) {
+            exits.set(b, new Map());
+            ends.set(b, new Set());
+        }
+        for (const t of from.get(q))
+            if (visible.has(t.on))
+                exits.get(b).set(JSON.stringify([t.on, blk.get(t.to)]), t);
+        const k = (0, core_1.termSig)(wf, q);
+        if (k !== "N")
+            ends.get(b).add(k);
     }
-    const into = (set) => [...set].every((s) => wf.transitions.some((t) => t.from === s && t.to === ob.join));
-    if (!into(P) || !into(Q))
-        return refute(ob, [], "a stream does not reach the join " + ob.join);
+    for (const q of live) {
+        const inner = closure(q, (x) => from.get(x).filter((t) => !visible.has(t.on)).map((t) => t.to));
+        const can = new Set(), end = new Set();
+        for (const x of inner) {
+            for (const t of from.get(x))
+                if (visible.has(t.on))
+                    can.add(JSON.stringify([t.on, blk.get(t.to)]));
+            end.add((0, core_1.termSig)(wf, x));
+        }
+        for (const [k, t] of exits.get(blk.get(q)))
+            if (!can.has(k))
+                return refute(ob, [t.on], "the stage of " + label.get(q) + " can be left by " + t.on + " (from " + label.get(t.from) + "), but not from " + label.get(q));
+        for (const k of ends.get(blk.get(q)))
+            if (!end.has(k))
+                return refute(ob, [], "the stage of " + label.get(q) + " contains an ending that " + label.get(q) + " cannot reach within the stage");
+    }
+    return certify(ob, w);
+}
+// `second` follows `first` and nothing else does or precedes; `second` declares
+// what it depends on; and neither needs the other, directly or indirectly.
+function checkOverlap(wf, w, ob) {
+    const { first: x, second: y } = ob;
+    if (x === y || y === wf.initial)
+        return refute(ob, [], "not two steps in sequence");
+    const out = wf.transitions.filter((t) => t.from === x), into = wf.transitions.filter((t) => t.to === y);
+    if (out.length !== 1 || into.length !== 1 || out[0].to !== y || into[0].from !== x)
+        return refute(ob, [], y + " is not simply the next step after " + x);
+    if ((0, core_1.termSig)(wf, x) !== "N" || (0, core_1.termSig)(wf, y) !== "N")
+        return refute(ob, [], "an ending is not a step of work");
+    const deps = (wf.meta && wf.meta.dependsOn) || {};
+    if (!(deps[y] || []).length)
+        return refute(ob, [], y + " does not declare what it depends on");
+    const needs = (q) => closure(q, (z) => deps[z] || []);
+    if (needs(y).has(x) || needs(x).has(y))
+        return refute(ob, [], "one of " + x + ", " + y + " depends on the other");
     return certify(ob, w);
 }
 function checkRanking(wf, w, ob) {
+    const inScc = new Set(ob.scc);
+    if (w.kind === "cycle") { // a counterexample to termination: follow it
+        const d = (0, core_1.deltaMap)(wf);
+        let q = w.state;
+        for (const a of w.word || [])
+            q = q === undefined ? undefined : d.get(q + "::" + a);
+        return (w.word || []).length && q === w.state
+            ? refute(ob, w.word, "after " + w.word.join(", ") + " the case is back at " + q)
+            : refute(ob, [], "the claimed cycle does not return to its start");
+    }
     if (w.kind !== "ranking")
         return refute(ob, [], "expected a ranking witness");
-    if (ob.kind !== "loop_terminates")
-        return refute(ob, [], "wrong obligation");
     const r = w.rank;
-    const inScc = new Set(ob.scc);
     for (const t of wf.transitions) {
         if (!inScc.has(t.from) || !inScc.has(t.to))
             continue;
-        const rf = r[t.from];
-        const rt = r[t.to];
-        if (rf === undefined || rt === undefined || !(rt < rf))
+        if (!(r[t.to] < r[t.from]))
             return refute(ob, [t.on], "rank does not decrease on " + t.on);
+    }
+    return certify(ob, w);
+}
+// With a counter on the transitions in ob.edges, (passes left, rank) falls on
+// every move inside the loop (Paper 1, Theorem 7.4): a counted move uses up a
+// pass, and every other move must lower the rank.
+function checkCap(wf, w, ob) {
+    if (w.kind !== "ranking")
+        return refute(ob, [], "expected a ranking witness");
+    if (!Number.isInteger(ob.cap) || ob.cap < 0)
+        return refute(ob, [], "the cap must be a whole number of passes");
+    const inScc = new Set(ob.scc), counted = new Set(ob.edges.map((e) => JSON.stringify([e.from, e.on]))), r = w.rank;
+    for (const t of wf.transitions) {
+        if (!inScc.has(t.from) || !inScc.has(t.to) || counted.has(JSON.stringify([t.from, t.on])))
+            continue;
+        if (!(r[t.to] < r[t.from]))
+            return refute(ob, [t.on], "a cycle can avoid the counter: rank does not decrease on " + t.on);
     }
     return certify(ob, w);
 }

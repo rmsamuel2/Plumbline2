@@ -633,10 +633,32 @@ app.post("/api/admin/purge-expired-auth", requireSuperuser, async (req, res, nex
 });
 
 /* ---- LLM proxy (key stays here, never in the browser) --------------------- */
-app.post("/api/llm", async (req, res, next) => {
+// Every request costs money on the server's key, so it needs a signed-in user,
+// is limited per user, and always uses the server's model. The exception is
+// "health", which the page asks before sign-in and which never calls the model.
+const LLM_PER_HOUR = Number(process.env.LLM_REQUESTS_PER_HOUR) || 60;
+const LLM_MAX_CHARS = 60000;
+const llmUse = new Map();   // user id -> times of recent requests (per process)
+function llmLimit(req, res, next) {
+  const now = Date.now(), id = req.session.userid;
+  const recent = (llmUse.get(id) || []).filter(t => now - t < 36e5);
+  if (recent.length >= LLM_PER_HOUR) {
+    res.set("Retry-After", String(Math.ceil((recent[0] + 36e5 - now) / 1000)));
+    return res.status(429).json({ error: "Hourly limit for AI requests reached" });
+  }
+  recent.push(now);
+  llmUse.set(id, recent);
+  next();
+}
+app.post("/api/llm", (req, res, next) => {
+  if ((req.body || {}).intent === "health") return res.json({ ok: true });
+  next();
+}, requireSession, llmLimit, async (req, res, next) => {
   try {
-    const { intent, payload, model } = req.body || {};
-    res.json(await llm.handle(intent, payload, model));
+    const { intent, payload } = req.body || {};
+    if (JSON.stringify(payload || {}).length > LLM_MAX_CHARS)
+      return res.status(413).json({ error: "Request too large" });
+    res.json(await llm.handle(intent, payload));
   } catch (e) {
     if (e.status === 400) return res.status(400).json({ error: e.message });
     next(e);

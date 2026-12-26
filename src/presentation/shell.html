@@ -87,7 +87,7 @@
       <div class="pane" id="pane_tools" style="display:none"><div id="tools"></div></div>
       <div class="pane" id="pane_table" style="display:none"><div id="inspector"></div><div id="editor"></div><div id="status" class="status ok">✓ Ready.</div></div>
       <div class="pane" id="pane_json" style="display:none"><p class="hint">One document: <b>workflow</b> + <b>cost</b> + <b>time</b>. Roles: step, quality, hold, decision, rework, terminal. Mark one state <code>"initial": true</code>; terminals take <code>"accept"</code> or <code>"reject"</code>. Edit the starter below, then <b>Load JSON</b>.</p><textarea id="json" spellcheck="false"></textarea><div style="margin-top:8px"><button class="btn" id="btnLoadJson">Load JSON</button></div></div>
-      <div class="pane" id="pane_analysis"><p class="hint">The certifying engine — findings are proven or refuted.</p><iframe id="results" title="Analysis"></iframe></div>
+      <div class="pane" id="pane_analysis"><p class="hint">Structure is checked: each finding is certified or refuted. Money and time are estimates from your costs and branch odds.</p><iframe id="results" title="Analysis"></iframe></div>
     </section>
   </div>
     <script>
