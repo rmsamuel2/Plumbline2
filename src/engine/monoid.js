@@ -18,12 +18,17 @@
  *
  * The six tools, stated on the monoid (each an obligation the kernel discharges):
  *   1. Transition morphism   η : Σ* ↠ M(A)      the mult table IS composition
- *   2. Zoom out              φ : M(A) ↠ M(A/π)  π is an M-congruence (quotient hom)
+ *   2. Zoom out              φ : M(A) ↠ M(A/π)  π is a STRONG congruence: states in one
+ *                                                 block make the same moves. Comparing only
+ *                                                 the moves both make is not sufficient.
  *   3. Spot duplicates       ψ : M(A) ↠ M_syn   Nerode/syntactic quotient
- *   4. Move the decision     h : M₁ ≅ M₂         monoid isomorphism (accepting-set-preserving)
- *   5. Run in parallel       M ↪ M/π₁ × M/π₂     two congruences, trivial meet (subdirect)
- *   6. Find the loops        M is APERIODIC       no nontrivial subgroup (Schützenberger);
- *                                                  a group element is the counterexample
+ *   4. Move the decision     h : M₁ ≅ M₂         isomorphism of SYNTACTIC monoids that sends each
+ *                                                 event to itself and keeps the endings
+ *   5. Two views             M ↪ M/π₁ × M/π₂     two congruences, trivial meet (subdirect);
+ *                                                 NOT by itself a licence to run in parallel
+ *   6. Find the loops        a non-empty word acting as a nonzero idempotent = a cycle;
+ *                            aperiodicity is reported separately: it means "no counting",
+ *                            and holds for many workflows that do loop
  *
  * Nothing here is trusted on faith: checkMonoid() REBUILDS M(A) from the workflow
  * and re-verifies every witness against it — certificate, or counterexample.
@@ -127,8 +132,8 @@ window.PlumblineMonoid = (function () {
   }
 
   /* ---- congruences (M-invariant partitions) ------------------------------ */
-  // A partition of Q is an M-congruence iff every generator respects it (then
-  // every product does too). The smallest congruence containing a pair {s,t}
+  // A partition of Q is a strong congruence iff, for every event, states in one
+  // block either all move, into one block, or all cannot move. The smallest congruence containing a pair {s,t}
   // is its closure under δ — the Hartmanis–Stearns principal congruence.
   function ufMake(Q) { var p = {}; Q.forEach(function (q) { p[q] = q; }); return p; }
   function ufFind(p, x) { while (p[x] !== x) { p[x] = p[p[x]]; x = p[x]; } return x; }
@@ -158,8 +163,10 @@ window.PlumblineMonoid = (function () {
       if (blockOf[Q[i]] !== blockOf[Q[j]]) continue;
       for (var a = 0; a < wf.alphabet.length; a++) {
         var x = d[Q[i] + "" + wf.alphabet[a]], y = d[Q[j] + "" + wf.alphabet[a]];
-        if (x !== undefined && y !== undefined && blockOf[x] !== blockOf[y])
-          return { ok: false, on: wf.alphabet[a], s: Q[i], t: Q[j] };
+        if ((x === undefined) !== (y === undefined))
+          return { ok: false, on: wf.alphabet[a], s: Q[i], t: Q[j], why: "only one of them can move" };
+        if (x !== undefined && blockOf[x] !== blockOf[y])
+          return { ok: false, on: wf.alphabet[a], s: Q[i], t: Q[j], why: "they move to different blocks" };
       }
     }
     return { ok: true };
@@ -212,62 +219,94 @@ window.PlumblineMonoid = (function () {
     return { classOf: cls, minimal: min, monoid: transitionMonoid(min) };
   }
 
-  /* ---- monoid isomorphism search (for redesign) -------------------------- */
-  // Fix images of M₁'s generators in M₂; a homomorphism is then determined on
-  // every element (as the product of generator images). Verify well-defined,
-  // bijective, identity- and accepting-set-preserving.
-  function acceptingSet(wf, M) {           // P ⊆ M : elements landing the initial state in an accept state
-    var P = {}, init = wf.initial;
-    for (var m = 0; m < M.size; m++) { var q = M.apply(m, init); if (q !== undefined && termSig(wf, q) === "A") P[m] = 1; }
-    return P;
+  // Keep only the moves that lie on a path from the start to some ending. Steps
+  // that lead nowhere do not change which histories finish.
+  function trim(wf) {
+    function grow(seed, a, b) {
+      var S = {}, st = seed.slice(); seed.forEach(function (q) { S[q] = 1; });
+      while (st.length) { var q = st.pop(); wf.transitions.forEach(function (t) { if (t[a] === q && !S[t[b]]) { S[t[b]] = 1; st.push(t[b]); } }); }
+      return S;
+    }
+    var live = grow([wf.initial], "from", "to");
+    var ends = grow(wf.states.filter(function (s) { return s.accept || s.reject; }).map(function (s) { return s.id; }), "to", "from");
+    function keep(q) { return q === wf.initial || (live[q] && ends[q]); }
+    return Object.assign({}, wf, {
+      states: wf.states.filter(function (s) { return keep(s.id); }),
+      transitions: wf.transitions.filter(function (t) { return keep(t.from) && keep(t.to) && ends[t.to]; })
+    });
   }
-  function findIso(A, MA, B, MB) {
-    if (MA.size !== MB.size) return null;
-    var genLettersA = A.alphabet, genLettersB = B.alphabet;
-    if (genLettersA.length !== genLettersB.length) {
-      // allow different alphabets only if same #generators as monoid elements
-    }
-    var PA = acceptingSet(A, MA), PB = acceptingSet(B, MB);
-    if (Object.keys(PA).length !== Object.keys(PB).length) return null;
-
-    // words that name each element of MA (BFS over generators)
-    var nameA = new Array(MA.size); nameA[MA.id] = [];
-    var qA = [MA.id];
-    while (qA.length) { var e = qA.shift();
-      for (var gi = 0; gi < genLettersA.length; gi++) { var g = MA.gens[genLettersA[gi]], p = MA.mul[e][g];
-        if (nameA[p] === undefined) { nameA[p] = nameA[e].concat(gi); qA.push(p); } } }
-
-    var candidates = [];
-    for (var g2 = 0; g2 < genLettersB.length; g2++) candidates.push(MB.gens[genLettersB[g2]]);
-    // also permit generic elements as images (search space small under the cap)
-    var pool = []; for (var m2 = 0; m2 < MB.size; m2++) pool.push(m2);
-
-    var kGen = genLettersA.length, imageOfGen = new Array(kGen), result = null;
-    function evalWord(name) { var e = MB.id; for (var i = 0; i < name.length; i++) e = MB.mul[e][imageOfGen[name[i]]]; return e; }
-    function backtrack(gi) {
-      if (result) return;
-      if (gi === kGen) {
-        var h = new Array(MA.size), used = {};
-        for (var m = 0; m < MA.size; m++) { if (nameA[m] === undefined) return; var im = evalWord(nameA[m]);
-          if (h[m] !== undefined && h[m] !== im) return; h[m] = im; }
-        for (var m2 = 0; m2 < MA.size; m2++) { if (used[h[m2]]) return; used[h[m2]] = 1; }   // bijective
-        if (h[MA.id] !== MB.id) return;
-        for (var mm = 0; mm < MA.size; mm++) for (var nn = 0; nn < MA.size; nn++)             // homomorphism
-          if (h[MA.mul[mm][nn]] !== MB.mul[h[mm]][h[nn]]) return;
-        for (var k in PA) if (!PB[h[k]]) return;                                              // accepting set
-        result = h; return;
+  // Pairs of states told apart by some event sequence, by marking (independent
+  // of the partition refinement in nerode()).
+  function distinguishedPairs(wf, Q) {
+    var d = deltaMap(wf), mark = {}, changed = true;
+    function k(p, q) { return p < q ? p + "\u0002" + q : q + "\u0002" + p; }
+    function to(q, a) { return d[q + "\u0001" + a]; }
+    while (changed) {
+      changed = false;
+      for (var i = 0; i < Q.length; i++) for (var j = i + 1; j < Q.length; j++) {
+        if (mark[k(Q[i], Q[j])]) continue;
+        var apart = termSig(wf, Q[i]) !== termSig(wf, Q[j]);
+        for (var a = 0; a < wf.alphabet.length && !apart; a++) {
+          var x = to(Q[i], wf.alphabet[a]), y = to(Q[j], wf.alphabet[a]);
+          apart = (x === undefined) !== (y === undefined) || (x !== undefined && x !== y && !!mark[k(x, y)]);
+        }
+        if (apart) { mark[k(Q[i], Q[j])] = 1; changed = true; }
       }
-      for (var c = 0; c < pool.length && !result; c++) { imageOfGen[gi] = pool[c]; backtrack(gi + 1); }
     }
-    backtrack(0);
-    return result;   // array h: MA-index -> MB-index, or null
+    return function (p, q) { return !!mark[k(p, q)]; };
+  }
+  // A shortest event sequence that ends differently in two designs, or null.
+  function distinguishingWord(a, b) {
+    var A = trim(a), B = trim(b), da = deltaMap(A), db = deltaMap(B), seen = {}, queue = [[A.initial, B.initial, []]];
+    var sigma = unionAlphabet(a, b);
+    while (queue.length) {
+      var it = queue.shift(), p = it[0], q = it[1], key = p + "\u0002" + q;
+      if (seen[key]) continue; seen[key] = 1;
+      var sa = p === undefined ? "N" : termSig(A, p), sb = q === undefined ? "N" : termSig(B, q);
+      if (sa !== sb) return { word: it[2], first: sa, second: sb };
+      if (p === undefined && q === undefined) continue;
+      sigma.forEach(function (e) {
+        queue.push([p === undefined ? undefined : da[p + "\u0001" + e], q === undefined ? undefined : db[q + "\u0001" + e], it[2].concat(e)]);
+      });
+    }
+    return null;
+  }
+  function unionAlphabet(a, b) {
+    var s = {}; [a, b].forEach(function (w) { w.alphabet.forEach(function (e) { s[e] = 1; }); w.transitions.forEach(function (t) { s[t.on] = 1; }); });
+    return Object.keys(s).sort();
+  }
+  // The syntactic monoid over a given alphabet, with the elements that lead the
+  // start to a good (A) and to a bad (R) ending.
+  function syntacticOver(wf, sigma) {
+    var t = Object.assign({}, trim(wf), { alphabet: sigma }), min = quotientAutomaton(t, nerode(t)), M = transitionMonoid(min);
+    var ends = []; for (var m = 0; m < M.size; m++) { var q = M.apply(m, min.initial); ends.push(q === undefined ? "N" : termSig(min, q)); }
+    return { M: M, ends: ends };
+  }
+
+  /* ---- letter-faithful isomorphism (for redesign) ------------------------ */
+  // The isomorphism must send each event to the same event, so there is nothing to
+  // search for: walk both monoids together from the identity. An isomorphism that
+  // renames events would call a design with approve and reject exchanged "equal".
+  function letterIso(X, Y, sigma) {
+    if (X.M.size !== Y.M.size) return null;
+    var h = new Array(X.M.size), queue = [X.M.id]; h[X.M.id] = Y.M.id;
+    while (queue.length) {
+      var e = queue.shift();
+      for (var i = 0; i < sigma.length; i++) {
+        var p = X.M.mul[e][X.M.gens[sigma[i]]], q = Y.M.mul[h[e]][Y.M.gens[sigma[i]]];
+        if (h[p] === undefined) { h[p] = q; queue.push(p); }
+        else if (h[p] !== q) return null;
+      }
+    }
+    for (var m = 0; m < h.length; m++) if (X.ends[m] !== Y.ends[h[m]]) return null;
+    return h;
   }
 
   /* ======================================================================
    * The Lemma kernel for monoid obligations. Rebuilds M(A) from wf and
    * re-verifies the supplied witness — certificate or counterexample.
    * ====================================================================*/
-  function cert(ob) { return { ok: true, certificate: { obligation: ob, checkedBy: "lemma-monoid@1.0.0" } }; }
+  function cert(ob) { return { ok: true, certificate: { obligation: ob, checkedBy: "lemma-monoid@1.1.0" } }; }
   function refute(ob, detail, trace) { return { ok: false, counterexample: { obligation: ob, detail: detail, trace: trace || [] } }; }
 
   function checkMonoid(wf, ob, w) {
@@ -279,6 +318,11 @@ window.PlumblineMonoid = (function () {
         for (var i = 0; i < M.size; i++) for (var j = 0; j < M.size; j++) {
           var comp = composeRep(M.elems[i].rep, M.elems[j].rep);
           if (M.index[keyOf(comp)] !== M.mul[i][j]) return refute(ob, "product " + i + "·" + j + " is not function composition");
+        }
+        var dm = deltaMap(wf);             // and right multiplication by an event IS one step of the machine
+        for (var e1 = 0; e1 < M.size; e1++) for (var l1 = 0; l1 < wf.alphabet.length; l1++) for (var q1 = 0; q1 < M.Q.length; q1++) {
+          var at = M.apply(e1, M.Q[q1]), step = at === undefined ? undefined : dm[at + "\u0001" + wf.alphabet[l1]];
+          if (M.apply(M.mul[e1][M.gens[wf.alphabet[l1]]], M.Q[q1]) !== step) return refute(ob, "element " + e1 + " followed by " + wf.alphabet[l1] + " differs from the machine");
         }
         for (var g = 0; g < M.size; g++) if (M.mul[M.id][g] !== g || M.mul[g][M.id] !== g)
           return refute(ob, "identity law fails at " + g);
@@ -297,15 +341,29 @@ window.PlumblineMonoid = (function () {
           " permutes states with no progress measure", orbit);
       }
 
+      case "monoid_acyclic": {               // no non-empty word acts as a nonzero idempotent
+        var word = {}, qw = [];
+        wf.alphabet.forEach(function (a) { var g = M.gens[a]; if (word[g] === undefined) { word[g] = [a]; qw.push(g); } });
+        while (qw.length) {
+          var e2 = qw.shift(), rep2 = M.elems[e2].rep;
+          if (M.mul[e2][e2] === e2 && rep2.some(function (r) { return r >= 0; })) {
+            var back = M.Q[rep2.filter(function (r) { return r >= 0; })[0]];
+            return refute(ob, "after " + word[e2].join(", ") + " a case is back at " + back, word[e2]);
+          }
+          wf.alphabet.forEach(function (a) { var p = M.mul[e2][M.gens[a]]; if (word[p] === undefined) { word[p] = word[e2].concat(a); qw.push(p); } });
+        }
+        return cert({ kind: ob.kind, acyclic: true, size: M.size });
+      }
+
       case "monoid_congruence": {            // zoom out: π is M-invariant ⇒ quotient homomorphism φ
         if (!w || w.kind !== "congruence") return refute(ob, "expected a congruence witness");
         var chk = isCongruence(wf, M.Q, w.blockOf);
-        if (!chk.ok) return refute(ob, "stage escapes: " + chk.s + " and " + chk.t + " agree but split on '" + chk.on + "'", [chk.on]);
+        if (!chk.ok) return refute(ob, "not a congruence: " + chk.s + " and " + chk.t + " share a block, but on '" + chk.on + "' " + chk.why, [chk.on]);
         // full invariance for ALL of M (⇒ φ:M↠M/π is well-defined and a homomorphism)
         for (var m = 0; m < M.size; m++) for (var qi = 0; qi < M.Q.length; qi++) for (var qj = qi + 1; qj < M.Q.length; qj++) {
           if (w.blockOf[M.Q[qi]] !== w.blockOf[M.Q[qj]]) continue;
           var iq = M.apply(m, M.Q[qi]), jq = M.apply(m, M.Q[qj]);
-          if (iq !== undefined && jq !== undefined && w.blockOf[iq] !== w.blockOf[jq])
+          if ((iq === undefined) !== (jq === undefined) || (iq !== undefined && w.blockOf[iq] !== w.blockOf[jq]))
             return refute(ob, "element " + m + " breaks invariance");
         }
         return cert({ kind: ob.kind, blocks: nBlocks(w.blockOf), quotientHom: true });
@@ -319,6 +377,10 @@ window.PlumblineMonoid = (function () {
         for (var qi2 = 0; qi2 < M.Q.length; qi2++) for (var qj2 = qi2 + 1; qj2 < M.Q.length; qj2++)
           if (w.classOf[M.Q[qi2]] === w.classOf[M.Q[qj2]] && termSig(wf, M.Q[qi2]) !== termSig(wf, M.Q[qj2]))
             return refute(ob, "merged states differ in accept/reject: " + M.Q[qi2] + ", " + M.Q[qj2]);
+        var apart = distinguishedPairs(wf, M.Q);   // and it must be the coarsest: separate classes really differ
+        for (var qi3 = 0; qi3 < M.Q.length; qi3++) for (var qj3 = qi3 + 1; qj3 < M.Q.length; qj3++)
+          if (w.classOf[M.Q[qi3]] !== w.classOf[M.Q[qj3]] && !apart(M.Q[qi3], M.Q[qj3]))
+            return refute(ob, "not the coarsest: " + M.Q[qi3] + " and " + M.Q[qj3] + " behave alike but are in different classes");
         return cert({ kind: ob.kind, classes: nBlocks(w.classOf), states: M.Q.length });
       }
 
@@ -336,19 +398,24 @@ window.PlumblineMonoid = (function () {
       }
 
       case "monoid_iso": {                   // move the decision / redesign
-        if (!w || w.kind !== "iso") return refute(ob, "expected an iso witness", w && w.trace);
-        var h = w.h, B = w.b;
-        var MA = transitionMonoid(wf), MB = transitionMonoid(B);
-        if (MA.capped || MB.capped) return refute(ob, "a monoid exceeded the cap");
-        if (h.length !== MA.size || MA.size !== MB.size) return refute(ob, "sizes differ", w.trace);
+        if (!w || w.kind !== "iso") return refute(ob, "expected an iso witness");
+        var sigma = unionAlphabet(wf, w.b), X = syntacticOver(wf, sigma), Y = syntacticOver(w.b, sigma), h = w.h;
+        if (X.M.capped || Y.M.capped) return refute(ob, "a monoid exceeded the cap");
+        if (!h || h.length !== X.M.size) {
+          var diff = distinguishingWord(wf, w.b);
+          return diff ? refute(ob, "the designs differ after: " + (diff.word.join(", ") || "(nothing)"), diff.word)
+                      : refute(ob, "no isomorphism was supplied");
+        }
+        if (X.M.size !== Y.M.size) return refute(ob, "sizes differ");
         var used = {};
-        for (var m3 = 0; m3 < MA.size; m3++) { if (h[m3] == null || used[h[m3]]) return refute(ob, "not a bijection"); used[h[m3]] = 1; }
-        if (h[MA.id] !== MB.id) return refute(ob, "identity not preserved");
-        for (var mm2 = 0; mm2 < MA.size; mm2++) for (var nn2 = 0; nn2 < MA.size; nn2++)
-          if (h[MA.mul[mm2][nn2]] !== MB.mul[h[mm2]][h[nn2]]) return refute(ob, "homomorphism law fails");
-        var PA2 = acceptingSet(wf, MA), PB2 = acceptingSet(B, MB);
-        for (var k2 in PA2) if (!PB2[h[k2]]) return refute(ob, "accepting behaviour not preserved");
-        return cert({ kind: ob.kind, iso: true, size: MA.size });
+        for (var m3 = 0; m3 < h.length; m3++) { if (h[m3] == null || used[h[m3]]) return refute(ob, "not a bijection"); used[h[m3]] = 1; }
+        if (h[X.M.id] !== Y.M.id) return refute(ob, "identity not preserved");
+        for (var l2 = 0; l2 < sigma.length; l2++)
+          if (h[X.M.gens[sigma[l2]]] !== Y.M.gens[sigma[l2]]) return refute(ob, "event " + sigma[l2] + " is not sent to itself", [sigma[l2]]);
+        for (var mm2 = 0; mm2 < h.length; mm2++) for (var nn2 = 0; nn2 < h.length; nn2++)
+          if (h[X.M.mul[mm2][nn2]] !== Y.M.mul[h[mm2]][h[nn2]]) return refute(ob, "homomorphism law fails");
+        for (var k2 = 0; k2 < h.length; k2++) if (X.ends[k2] !== Y.ends[h[k2]]) return refute(ob, "endings not preserved");
+        return cert({ kind: ob.kind, iso: true, letterFaithful: true, size: X.M.size });
       }
 
       default: return refute(ob, "unknown monoid obligation");
@@ -383,8 +450,8 @@ window.PlumblineMonoid = (function () {
     var ORDER = ["step", "quality", "hold", "decision", "rework", "terminal"];
     var roleBlock = {}; wf.states.forEach(function (s) { roleBlock[s.id] = "r" + Math.max(0, ORDER.indexOf(s.role)); });
     out.push(verdictFinding(wf, "zoom_out",
-      "Roll up into " + nBlocks(roleBlock) + " stages",
-      "π (by role) must be an M-congruence; then φ : M(A) ↠ M(A/π) is a surjective monoid homomorphism.",
+      "Group by role into " + nBlocks(roleBlock) + " blocks, keeping every event",
+      "π (by role) must be a strong congruence; then φ : M(A) ↠ M(A/π) is a surjective monoid homomorphism.",
       { kind: "monoid_congruence" }, { kind: "congruence", blockOf: roleBlock }));
 
     // 3. Spot duplicates — the Nerode / syntactic quotient
@@ -401,7 +468,7 @@ window.PlumblineMonoid = (function () {
     var congs = [], seenC = {};
     for (var i = 0; i < Q.length; i++) for (var j = i + 1; j < Q.length; j++) {
       var pc = principalCongruence(wf, Q, Q[i], Q[j]), nb = nBlocks(pc);
-      if (nb < 2 || nb >= Q.length) continue;
+      if (nb < 2 || nb >= Q.length || !isCongruence(wf, Q, pc).ok) continue;
       var sig = Q.map(function (q) { return pc[q]; }).join(",");
       if (!seenC[sig]) { seenC[sig] = 1; congs.push(pc); }
     }
@@ -414,17 +481,20 @@ window.PlumblineMonoid = (function () {
         if (trivial) parallel = { pi1: congs[p1], pi2: congs[p2] };
       }
     if (parallel) out.push(verdictFinding(wf, "run_in_parallel",
-      "Parallel decomposition M ↪ M/π₁ × M/π₂",
-      "Two orthogonal congruences (trivial meet) give a subdirect embedding — independent streams.",
+      "Two views determine the step: M ↪ M/π₁ × M/π₂",
+      "Two congruences with trivial meet give a subdirect embedding. This does not by itself allow work to run in parallel.",
       { kind: "subdirect_product" }, { kind: "subdirect", pi1: parallel.pi1, pi2: parallel.pi2 }));
-    else out.push({ tool: "run_in_parallel", title: "No non-trivial parallel decomposition", provenance: "n/a",
+    else out.push({ tool: "run_in_parallel", title: "No decomposition into two views", provenance: "n/a",
       detail: "No two orthogonal congruences with trivial meet; the machine is subdirectly irreducible on this axis.",
       verdict: { ok: false, counterexample: { detail: "no orthogonal congruence pair" } } });
 
-    // 6. Find the loops — aperiodicity (no nontrivial subgroup)
-    out.push(verdictFinding(wf, "find_loops",
-      "Aperiodicity (no counter / permutation loop)",
-      "M(A) is aperiodic iff it contains no nontrivial subgroup (Schützenberger: L is star-free). A group element is a real loop.",
+    // 6. Find the loops — a nonzero idempotent from a non-empty word is a cycle
+    out.push(verdictFinding(wf, "find_loops", "No case can return to an earlier step",
+      "The workflow has a cycle exactly when some non-empty event sequence acts as a nonzero idempotent of M(A).",
+      { kind: "monoid_acyclic" }, null));
+    out.push(verdictFinding(wf, "counting",
+      "Aperiodicity (the workflow does not count)",
+      "M(A) is aperiodic iff it contains no nontrivial subgroup (Schützenberger: L is star-free). This says nothing about ordinary rework loops.",
       { kind: "monoid_aperiodic" }, null));
 
     return out;
@@ -432,22 +502,21 @@ window.PlumblineMonoid = (function () {
 
   // 5. Move the decision / redesign — monoid isomorphism of two designs
   function redesign(a, b) {
-    var MA = transitionMonoid(a), MB = transitionMonoid(b);
+    var sigma = unionAlphabet(a, b), X = syntacticOver(a, sigma), Y = syntacticOver(b, sigma);
     var title, ob = { kind: "monoid_iso" }, w = { kind: "iso", b: b };
-    if (MA.capped || MB.capped) { w.h = []; title = "Monoid too large to compare"; }
+    if (X.M.capped || Y.M.capped) title = "Monoid too large to compare";
     else {
-      var h = findIso(a, MA, b, MB);
-      if (h) { w.h = h; title = "Redesign preserves behaviour (M₁ ≅ M₂)"; }
-      else { w.h = []; title = "Redesign moved a decision (no monoid isomorphism)"; }
+      w.h = letterIso(X, Y, sigma);
+      title = w.h ? "Redesign preserves behaviour" : "Redesign changes behaviour";
     }
     var v = checkMonoid(a, ob, w);
     return { tool: "check_redesign", title: title,
-      detail: "Two designs are behaviourally equal iff their syntactic monoids are isomorphic (accepting set preserved).",
+      detail: "Two designs are behaviourally equal iff their syntactic monoids are isomorphic by a map that sends each event to itself and preserves the endings.",
       verdict: v, provenance: v.ok ? "monoid-certified" : "refuted" };
   }
 
   return {
-    version: "plumbline-monoid@1.0.0",
+    version: "plumbline-monoid@1.1.0",
     transitionMonoid: transitionMonoid,
     syntacticMonoid: syntacticMonoid,
     aperiodicity: function (wf) { return aperiodicity(transitionMonoid(wf)); },

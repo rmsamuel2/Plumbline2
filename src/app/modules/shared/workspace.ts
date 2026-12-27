@@ -299,33 +299,6 @@ function ensureDoc() { if (active < 0) {
 } return docs[active]; }
 /* ---------- structural analysis helpers ---------- */
 
-/* main.ts:283-283 */
-function outOf(w, id) { return w.transitions.filter(t => t.from === id); }
-
-/* main.ts:284-284 */
-function roleOf(w, id) { var _a; return (_a = w.states.find(s => s.id === id)) === null || _a === void 0 ? void 0 : _a.role; }
-
-/* main.ts:285-303 */
-function reachable(w) {
-    var _a;
-    var _b;
-    const adj = {};
-    for (const t of w.transitions)
-        (adj[_b = t.from] || (adj[_b] = [])).push(t.to);
-    const seen = new Set([w.initial || ((_a = w.states[0]) === null || _a === void 0 ? void 0 : _a.id)]);
-    const q = [...seen];
-    while (q.length) {
-        const c = q.shift();
-        for (const n of adj[c] || []) {
-            if (!seen.has(n)) {
-                seen.add(n);
-                q.push(n);
-            }
-        }
-    }
-    return seen;
-}
-
 /* main.ts:304-324 */
 function depthMap(w) {
     var _a;
@@ -348,53 +321,6 @@ function depthMap(w) {
     }
     return dep;
 }
-
-/* main.ts:325-347 */
-function backEdges(w) {
-    var _a;
-    var _b;
-    const adj = {};
-    for (const t of w.transitions)
-        (adj[_b = t.from] || (adj[_b] = [])).push({ on: t.on, to: t.to });
-    const color = {};
-    const stack = new Set();
-    const res = [];
-    const dfs = (u) => { color[u] = 1; stack.add(u); for (const e of adj[u] || []) {
-        if (stack.has(e.to))
-            res.push({ from: u, on: e.on, to: e.to });
-        else if (!color[e.to])
-            dfs(e.to);
-    } stack.delete(u); color[u] = 2; };
-    const start = w.initial || ((_a = w.states[0]) === null || _a === void 0 ? void 0 : _a.id);
-    if (start)
-        dfs(start);
-    for (const s of w.states)
-        if (!color[s.id])
-            dfs(s.id);
-    return res;
-}
-
-/* main.ts:348-367 */
-function pathBetween(w, start, goal) {
-    var _a;
-    const adj = {};
-    for (const t of w.transitions)
-        (adj[_a = t.from] || (adj[_a] = [])).push(t.to);
-    const seen = new Set(), path = [];
-    const dfs = (u) => { path.push(u); if (u === goal)
-        return true; seen.add(u); for (const v of adj[u] || []) {
-        if (!seen.has(v) && dfs(v))
-            return true;
-    } path.pop(); return false; };
-    if (start && goal && dfs(start))
-        return path;
-    const out = [];
-    for (const x of [start, goal])
-        if (x && !out.includes(x))
-            out.push(x);
-    return out;
-}
-/* ---------- per-tool suggestion computation ---------- */
 
 /* main.ts:495-499 */
 function effective(d) { const out = []; for (const ids of d.toolIds)
@@ -537,6 +463,32 @@ function editorMid(min, max) { const a = editorNum(min); const b = (max === unde
 function editorKey(v, fallback) { const raw = String(v !== null && v !== void 0 ? v : "").trim() || fallback; return raw.replace(/\s+/g, "_").replace(/[^A-Za-z0-9_.:-]/g, "_"); }
 
 /* main.ts:1406-1419 */
+// The event name of every arrow in the machine, in drawing order. The one place where
+// events are named: the translation, the canvas and the sync back to the editor all use it.
+//  - Arrows with one event name keep it, except a repeat leaving the same box, which gets
+//    a number. The numbered name occurs nowhere else in the drawing.
+//  - Two different names never become one, even if they differ only in symbols the engine drops.
+//  - `event` is the name as drawn, given only where the machine's name differs from it.
+function editorEventNames(data) {
+    const list = Array.isArray(data === null || data === void 0 ? void 0 : data.transitions) ? data.transitions : [];
+    const drawn = list.map((t, i) => { const raw = String(t.event_name || t.transition_key || "").trim(); return { raw, id: raw ? raw.replace(/\s+/g, "_") : "\n" + i, key: editorKey(raw, "event" + (i + 1)) }; });
+    const taken = new Set(drawn.map((x) => x.key));
+    const fresh = (base) => { let n = 2; while (taken.has(base + "_" + n))
+        n++; const name = base + "_" + n; taken.add(name); return name; };
+    const nameOf = new Map(), owner = new Map();
+    // A name the engine can use unchanged has first claim on it.
+    [...drawn.filter((x) => x.id === x.key), ...drawn].forEach((x) => { if (nameOf.has(x.id))
+        return; const on = owner.has(x.key) ? fresh(x.key) : x.key; owner.set(on, x.id); nameOf.set(x.id, on); });
+    const used = new Set();
+    return drawn.map((x, i) => {
+        const box = String(list[i].from_state_key || "") + "\n";
+        let on = nameOf.get(x.id);
+        if (used.has(box + on))
+            on = fresh(on);
+        used.add(box + on);
+        return x.raw && on !== x.id ? { on, event: x.raw } : { on };
+    });
+}
 function editorRole(type) {
     const t = String(type || "").toUpperCase();
     if (t.includes("FINAL") || t.includes("END") || t.includes("DONE"))
@@ -601,26 +553,24 @@ function editorDataToUnified(data) {
             st.reject = true;
         return st;
     });
-    const usedByFrom = new Set();
+    const eventNames = editorEventNames(data);
     const wfTransitions = [];
     transitionsIn.forEach((transition, index) => {
         const from = idFor.get(String(transition.from_state_key || ""));
         const to = idFor.get(String(transition.to_state_key || ""));
         if (!from || !to)
             return;
-        let on = editorKey(transition.event_name || transition.transition_key, "event" + (index + 1));
-        const base = on;
-        let n = 2;
-        while (usedByFrom.has(from + "::" + on)) {
-            on = base + "_" + (n++);
-        }
-        usedByFrom.add(from + "::" + on);
-        wfTransitions.push({ from, on, to });
+        wfTransitions.push({ from, to, ...eventNames[index] });
     });
     const alphabet = Array.from(new Set(wfTransitions.map(t => t.on))).sort();
     const accepts = wfStates.filter((s) => s.accept).map((s) => s.id);
     const rejects = wfStates.filter((s) => s.reject).map((s) => s.id);
     const wf = { id: "editor_" + editorKey(process.process_key || process.name, "workflow"), name: String(process.name || "Workflow Editor Process"), alphabet, states: wfStates, transitions: wfTransitions, initial: initialId, accepts, rejects };
+    const dependsOn = {};
+    statesIn.forEach((s) => { const id = idFor.get(String(s.state_key || "")); const l = (Array.isArray(s.depends_on) ? s.depends_on : []).map((k) => idFor.get(String(k))).filter(Boolean); if (id && l.length)
+        dependsOn[id] = l; });
+    if (Object.keys(dependsOn).length)
+        wf.meta = { dependsOn };
     const stepCost = {};
     const stepMinutes = {};
     const owner = {};
@@ -688,9 +638,7 @@ function editorWorkflowIdMap(data) { const seen = new Set(); const out = new Map
     id = base + "_" + (n++); seen.add(id); out.set(String(state.state_key || id), id); }); return out; }
 
 /* main.ts:607-609 */
-function editorDocTransitionKey(data, transition, index, idFor) { const from = idFor.get(String(transition.from_state_key || "")) || editorKey(transition.from_state_key, "from"); const to = idFor.get(String(transition.to_state_key || "")) || editorKey(transition.to_state_key, "to"); const used = new Set(); (Array.isArray(data === null || data === void 0 ? void 0 : data.transitions) ? data.transitions : []).slice(0, index).forEach((t, i) => { if (String(t.from_state_key || "") === String(transition.from_state_key || ""))
-    used.add(editorKey(t.event_name || t.transition_key, "event" + (i + 1))); }); let on = editorKey(transition.event_name || transition.transition_key, "event" + (index + 1)); const base = on; let n = 2; while (used.has(on))
-    on = base + "_" + (n++); return from + "|" + on + "|" + to; }
+function editorDocTransitionKey(data, transition, index, idFor, names) { const from = idFor.get(String(transition.from_state_key || "")) || editorKey(transition.from_state_key, "from"); const to = idFor.get(String(transition.to_state_key || "")) || editorKey(transition.to_state_key, "to"); return from + "|" + (names || editorEventNames(data))[index].on + "|" + to; }
 
 /* main.ts:1674-1689 */
 function studioStateTypeForRole(st) {
@@ -1017,7 +965,8 @@ function studioDocToEditorData(d) {
     const wfTrans = Array.isArray(d.wf && d.wf.transitions) ? d.wf.transitions : [];
     const wanted = new Set(wfTrans.map(t => t.from + "|" + t.on + "|" + t.to));
     const allTr = data.transitions || [];
-    const trKeys = allTr.map((tr, index) => editorDocTransitionKey(data, tr, index, idFor));
+    const eventNames = editorEventNames(data);
+    const trKeys = allTr.map((tr, index) => editorDocTransitionKey(data, tr, index, idFor, eventNames));
     const present = new Set();
     data.transitions = allTr.filter((tr, index) => {
         if (removedKeys.has(String(tr.from_state_key || "")) || removedKeys.has(String(tr.to_state_key || "")))
@@ -1044,7 +993,7 @@ function studioDocToEditorData(d) {
         data.transitions.push({
             process_key: data.process && data.process.process_key,
             transition_key: tk,
-            event_name: String(t.on || "go"),
+            event_name: String(t.event || t.on || "go"),
             from_state_key: fromKey,
             to_state_key: toKey,
             sort_order: 100
@@ -1053,6 +1002,27 @@ function studioDocToEditorData(d) {
     });
     return data;
 }
+// Removing an arrow can free a name (reviewed_2 becomes reviewed). Give the open machine the
+// names its saved drawing now yields, so that the two keep matching arrow for arrow.
+function realignEventNames(d, data) {
+    const idFor = editorWorkflowIdMap(data), names = editorEventNames(data), free = new Set(names.keys()), moved = [];
+    const plain = (v) => String(v || "").trim().replace(/\s+/g, "_");
+    d.wf.transitions.forEach((t) => {
+        const i = [...free].find((k) => { const x = data.transitions[k]; return idFor.get(String(x.from_state_key || "")) === t.from && idFor.get(String(x.to_state_key || "")) === t.to && plain(x.event_name || x.transition_key) === plain(t.event || t.on); });
+        if (i === undefined)
+            return;
+        free.delete(i);
+        if (names[i].on !== t.on)
+            moved.push([t, names[i], d.branch[t.from + "::" + t.on]]);
+    });
+    moved.forEach(([t]) => { delete d.branch[t.from + "::" + t.on]; });
+    moved.forEach(([t, name, p]) => { delete t.event; Object.assign(t, name); if (p !== undefined)
+        d.branch[t.from + "::" + t.on] = p; });
+    if (moved.length)
+        d.wf = normalise(d.wf);
+    return moved.length;
+}
+function setEventName(t, v) { t.on = v; delete t.event; }
 
 /* main.ts:2376-2376 */
 function toolHasComputed(d, i) { return (d.toolIds[i] || []).length > 0; }
@@ -1087,6 +1057,11 @@ function hydrateDoc(dd) {
 
 /* main.ts:2444-2450 */  /* HOOK: see PHASE1_ASSIGNMENT.md */
 function persist() {
+    const current = active >= 0 ? D() : null;
+    const access = current && (current.adminWorkflowAccess ||
+        current.adminWorkflowEdit || current.adminWorkflowView);
+    if (access && access.mode === "view")
+        return;
     /* workspace view state is ephemeral; saved workflows live in the database.
      * Prompt1: keep the Workflow Editor showing the same thing the Analysis
      * screen is working on — push the (possibly changed) model back. */
@@ -1105,6 +1080,11 @@ catch (e) { } }
 function commit() {
     if (active < 0) { fire("change"); return; }
     const d = D();
+    const access = d && (d.adminWorkflowAccess || d.adminWorkflowEdit || d.adminWorkflowView);
+    if (access && access.mode === "view") {
+        fire("change");
+        return;
+    }
     resetTools(d);
     /* was: renderCanvas(); renderTable(); renderInspector(); syncJson();
        renderTools(); syncToolButtons();  - now the "change" hook. */
@@ -1146,6 +1126,8 @@ exports["ROLES"] = ROLES;
 exports["ROLE_COLOR"] = ROLE_COLOR;
 exports["CHIPS"] = CHIPS;
 exports["NW"] = NW;
+exports["NH"] = NH;
+exports["PAD"] = PAD;
 exports["GRID"] = GRID;
 exports["USER_DB_KEY"] = USER_DB_KEY;
 exports["SCAFFOLD"] = SCAFFOLD;
@@ -1163,12 +1145,7 @@ exports["placeNew"] = placeNew;
 exports["layoutMissing"] = layoutMissing;
 exports["D"] = D;
 exports["ensureDoc"] = ensureDoc;
-exports["outOf"] = outOf;
-exports["roleOf"] = roleOf;
-exports["reachable"] = reachable;
 exports["depthMap"] = depthMap;
-exports["backEdges"] = backEdges;
-exports["pathBetween"] = pathBetween;
 exports["effective"] = effective;
 exports["rebuild"] = rebuild;
 exports["totals"] = totals;
@@ -1188,6 +1165,9 @@ exports["isEditorData"] = isEditorData;
 exports["editorDataToUnified"] = editorDataToUnified;
 exports["editorWorkflowIdMap"] = editorWorkflowIdMap;
 exports["editorDocTransitionKey"] = editorDocTransitionKey;
+exports["editorEventNames"] = editorEventNames;
+exports["realignEventNames"] = realignEventNames;
+exports["setEventName"] = setEventName;
 exports["studioStateTypeForRole"] = studioStateTypeForRole;
 exports["studioDocToEditorData"] = studioDocToEditorData;
 exports["studioIRToEditorData"] = studioIRToEditorData;

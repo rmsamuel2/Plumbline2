@@ -1,4 +1,4 @@
--- Migration 006: add 'collaborator' user type
+-- Migration 008: add 'collaborator' user type
 --
 -- A collaborator has the same analytical capabilities as an analyst but is
 -- identified separately (e.g. for external partners or team members who do

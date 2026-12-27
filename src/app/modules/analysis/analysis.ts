@@ -10,8 +10,9 @@
  * main.ts:4-7 lines below - they are NOT re-declared here.
  * PHASE2: the io_1 and lemma_1 requires go away when the engine moves behind
  *         /api/engine/*.
- * PHASE4: computeTool() and the six tool branches are engine IP that must move
- *         to the server; the graph helpers they use already live in workspace.
+ * PHASE4: computeTool() no longer holds any rules or prices. It shows what
+ *         PlumblineEngine.improvements() returns, so only that call has to
+ *         move to the server.
  * Both are marked in place.
  *
  * VISIBILITY: toggles the "active" CLASS on #studioPage. studio.css:180-181
@@ -32,6 +33,13 @@ var ed_1   = require("studio/modules/editor.ts");
 var initialised = false;
 var CTX = null;   /* set by mount; retained so one-time bindings reach services */
 var strategicSort = "opportunity";
+var strategicView = "math";
+var strategicAiState = { status: "idle", result: null, signature: "", error: "",
+    source: "live", reportId: null, createdAt: null, aiGeneratedAt: null,
+    mathematicalSnapshot: null, workflowSnapshots: [] };
+var strategicAiSaving = false;
+var strategicAiSaveMessage = "";
+var aiReportExplorerState = { reports: [], selectedId: null, workflowKey: "all", filter: "", busy: false };
 
 
 /* main.ts:4-4 */
@@ -118,132 +126,84 @@ function addChip(spec, x, y) {
     ws_1.commit();
 }
 
-/* main.ts:368-494 */  /* PHASE4: engine IP -> server/src/engine/suggest.js */
+/* ---------- per-tool suggestions: a view of the engine's findings ----------
+ * Nothing is analysed or priced here. window.PlumblineEngine.improvements()
+ * proposes, checks and prices; this code turns its answer into cards and marks
+ * on the drawing. The report below the cards is built from the same call. */
+const TOOL_OF = { zoom_out: 0, spot_duplicates: 1, run_in_parallel: 4, find_loops: 5 };
+const NO_CLAIM = {
+    0: ["No stage picture found", "No grouping of these steps keeps the behaviour exactly, so none is offered."],
+    1: ["No duplicates or dead branches", "Every step can be reached, and no two steps behave alike."],
+    2: ["Needs an event log", "Comparing the plan with reality needs a record of what really happened. Plumbline cannot read one yet, so it makes no claim."],
+    3: ["Needs a second design", "Whether a decision can move earlier is settled by comparing this workflow with a proposed redesign. There is no redesign to compare yet, so no claim is made."],
+    4: ["No overlap can be shown", "Two steps may overlap when one directly follows the other and the later one's declared dependencies leave the earlier one out. Declare dependencies in the Workflow Editor to have this checked."],
+    5: ["No loops", "All work moves forward."]
+};
+function engineOptions(d) {
+    const opts = { time: d.time };
+    if (d.wf.states.length && d.wf.states.every(s => String(d.stage[s.id] || "").trim()))
+        opts.groupings = [{ name: "your categories", blockOf: Object.fromEntries(d.wf.states.map(s => [s.id, String(d.stage[s.id]).trim()])) }];
+    return opts;
+}
+function engineKey(d) { return JSON.stringify([d.wf, d.cost, d.time, d.branch, d.stage]); }
+let engineMemo = { key: "", items: [] };
+function engineItems(d) {
+    const key = engineKey(d);
+    if (engineMemo.key !== key) {
+        let items = [];
+        const r = (0, io_1.parseWorkflow)(ws_1.normalise(d.wf));
+        if (r.ok)
+            items = window.PlumblineEngine.improvements(r.value, { stepCost: d.cost, branchProb: d.branch }, engineOptions(d)).items;
+        engineMemo = { key, items, errors: r.ok ? [] : r.errors };
+    }
+    return engineMemo;
+}
+function overlayFor(f) {
+    const a = f.act;
+    if (f.provenance !== "certified" || !a)
+        return () => { };
+    if (a.kind === "stages")
+        return (o, d) => {
+            const dep = ws_1.depthMap(ws_1.normalise(d.wf)), at = (b) => Math.min(...b.map(q => { var _a; return (_a = dep[q]) !== null && _a !== void 0 ? _a : 999; }));
+            a.blocks.slice().sort((x, y) => at(x) - at(y)).forEach((b, k) => b.forEach(id => { o.stageTag[id] = { label: "Stage " + (k + 1), color: ANALYSIS_STAGE_COLORS[k % ANALYSIS_STAGE_COLORS.length] }; }));
+        };
+    if (a.kind === "merge")
+        return (o) => { (a.drop || []).forEach(id => { o.flag[id] = { dim: true, badge: "merge → " + a.keep }; }); };
+    if (a.kind === "delete")
+        return (o) => { o.flag[a.state] = { dim: true, badge: "unreachable — delete" }; };
+    if (a.kind === "overlap")
+        return (o, d) => { const p = d.pos[a.first]; if (p)
+            d.pos[a.second] = { x: p.x, y: p.y + 64 }; o.bands.push({ label: "parallel", ids: [a.first, a.second] }); };
+    if (a.kind === "cap")
+        return (o) => { a.edges.forEach(e => { o.edge[e.from + "|" + e.on + "|" + e.to] = "cap ≤ " + a.cap; }); a.scc.forEach(id => { o.flag[id] = { ...(o.flag[id] || {}), color: "#C8842A" }; }); };
+    return () => { };
+}
 function computeTool(d, i) {
-    var _a, _b, _c, _d, _e;
-    var _f;
-    if (d.toolIds[i].length)
-        return; // cached
-    const w = ws_1.normalise(d.wf);
-    const made = [];
-    const add = (s) => { const id = "t" + i + "_" + made.length; const full = { ...s, id, tool: i }; made.push(full); d.sugs[id] = full; d.toolIds[i].push(id); };
-    if (i === 0) { // zoom out
-        const dep = ws_1.depthMap(w);
-        const bands = {};
-        for (const s of w.states) {
-            const dd = (_a = dep[s.id]) !== null && _a !== void 0 ? _a : 0;
-            (bands[dd] || (bands[dd] = [])).push(s.id);
-        }
-        const ids = Object.keys(bands).map(Number).sort((a, b) => a - b);
-        add({ title: "Label " + ids.length + " big-picture stages", found: "The " + w.states.length + " statuses roll up cleanly into " + ids.length + " stages by depth from the start. Instead of drawing extra grouping boxes, each tile is labeled and outlined by its analysis stage.",
-            time: w.states.length * 2, cost: 0, clarity: true,
-            apply: (o) => { ids.forEach((dd, k) => { const label = "Stage " + (k + 1), color = ANALYSIS_STAGE_COLORS[k % ANALYSIS_STAGE_COLORS.length]; (bands[dd] || []).forEach(id => { o.stageTag[id] = { label, color }; }); }); } });
-    }
-    else if (i === 1) { // spot duplicates + dead
-        const reach = ws_1.reachable(w);
-        const sig = {};
-        for (const s of w.states) {
-            if (s.terminal || s.initial) { }
-            const o = ws_1.outOf(w, s.id).map(t => ws_1.roleOf(w, t.to)).sort().join(",");
-            if (s.role !== "terminal" && !s.initial) {
-                (sig[_f = s.role + "::" + o] || (sig[_f] = [])).push(s.id);
+    const key = engineKey(d);
+    if (d.toolIds[i].length && (d.toolKeys || {})[i] === key)
+        return; // up to date
+    const wasOn = d.toolIds[i].some(id => d.applied.has(id));
+    d.toolIds[i].forEach(id => { d.applied.delete(id); delete d.sugs[id]; });
+    d.toolIds[i] = [];
+    (d.toolKeys || (d.toolKeys = {}))[i] = key;
+    const add = (x) => { const id = "t" + i + "_" + d.toolIds[i].length; d.sugs[id] = { ...x, id, tool: i }; d.toolIds[i].push(id); if (wasOn)
+        d.applied.add(id); };
+    const { items, errors } = engineItems(d);
+    if (errors && errors.length)
+        add({ title: "Not analysed", found: "Fix the drawing first: " + errors.join("; ") + ".", verdict: "needs", time: 0, cost: 0, clarity: true, apply: () => { } });
+    else {
+        for (const f of items)
+            if (TOOL_OF[f.tool] === i) {
+                const why = f.verdict && !f.verdict.ok && f.verdict.counterexample.detail;
+                add({ title: f.title, found: f.detail + (why ? " Reason: " + why + "." : ""), verdict: f.provenance, tradeoff: f.tradeoff, time: f.minutes, cost: f.cost, clarity: !f.cost && !f.minutes && !f.tradeoff, apply: overlayFor(f) });
             }
-        }
-        for (const k in sig) {
-            if (sig[k].length >= 2) {
-                const grp = sig[k];
-                const keep = grp[0];
-                const drop = grp.slice(1);
-                add({ title: drop.length + 1 + " identical steps → keep one", found: grp.join(", ") + " run the identical transitions. Maintain one, retire " + drop.join(", ") + ".",
-                    time: drop.reduce((a, x) => a + (d.time[x] || 0), 0) / 2, cost: drop.reduce((a, x) => a + (d.cost[x] || 0), 0),
-                    apply: (o) => { drop.forEach(x => o.flag[x] = { dim: true, badge: "merge → " + keep }); } });
-            }
-        }
-        for (const s of w.states) {
-            if (!reach.has(s.id))
-                add({ title: "Dead branch: " + s.id, found: s.id + " cannot be reached from the start — it is dead and can be deleted.",
-                    time: 0, cost: d.cost[s.id] || 0, apply: (o) => { o.flag[s.id] = { dim: true, badge: "unreachable — delete" }; } });
-        }
-        if (!made.length)
-            add({ title: "No duplicates or dead branches", found: "Every step is reachable and behaviourally distinct — a clean result.", time: 0, cost: 0, clarity: true, apply: () => { } });
+        if (!d.toolIds[i].length)
+            add({ title: NO_CLAIM[i][0], found: NO_CLAIM[i][1], verdict: i === 2 || i === 3 || i === 4 ? "needs" : "clean", time: 0, cost: 0, clarity: true, apply: () => { } });
     }
-    else if (i === 2) { // plan vs reality
-        const hold = w.states.find(s => s.role === "hold") || w.states.find(s => s.role === "quality");
-        const anchor = hold || w.states.find(s => s.role !== "terminal" && !s.initial) || w.states[0];
-        const p = d.pos[anchor.id] || { x: ws_1.PAD, y: ws_1.PAD };
-        const down = w.states.filter(s => s.role !== "terminal").reduce((a, s) => a + (d.cost[s.id] || 0), 0);
-        add({ title: "Unplanned hold seen in the logs", found: "At “" + anchor.label + "” the executed logs show an out-of-order hold the documented process never authorises.",
-            time: 30, cost: Math.round(down * 0.10),
-            apply: (o) => { o.ghosts.push({ x: p.x, y: p.y - 58, text: "⚠ unplanned hold (in logs, not in plan)" }); o.flag[anchor.id] = { color: "#B2453C" }; } });
-    }
-    else if (i === 3) { // move the decision
-        const decs = w.states.filter(s => s.role === "decision");
-        const dep = ws_1.depthMap(w);
-        if (decs.length) {
-            const late = decs.slice().sort((a, b) => { var _a, _b; return ((_a = dep[b.id]) !== null && _a !== void 0 ? _a : 0) - ((_b = dep[a.id]) !== null && _b !== void 0 ? _b : 0); })[0];
-            const upstream = w.states.filter(s => { var _a, _b; return ((_a = dep[s.id]) !== null && _a !== void 0 ? _a : 0) < ((_b = dep[late.id]) !== null && _b !== void 0 ? _b : 0) && s.role !== "terminal"; });
-            const saveC = Math.round(upstream.reduce((a, s) => a + (d.cost[s.id] || 0), 0) * 0.15);
-            const saveT = Math.round(upstream.reduce((a, s) => a + (d.time[s.id] || 0), 0) * 0.15);
-            add({ title: "Decide earlier at “" + late.label + "”", found: "The go/no-go at “" + late.label + "” can move ahead of the costly work upstream, scrapping cheap instead of finished.",
-                time: saveT, cost: saveC,
-                apply: (o, dd) => { const p = dd.pos[late.id]; if (p) {
-                    dd.pos[late.id] = { x: Math.max(ws_1.PAD, p.x - ws_1.COLW), y: p.y };
-                } o.flag[late.id] = { color: "#5B4B8A", badge: "moved earlier" }; } });
-        }
-        else
-            add({ title: "No relocatable decision", found: "This workflow has no decision gate to move.", time: 0, cost: 0, clarity: true, apply: () => { } });
-    }
-    else if (i === 4) { // run in parallel
-        const indeg = {};
-        const outd = {};
-        for (const t of w.transitions) {
-            outd[t.from] = ((_b = outd[t.from]) !== null && _b !== void 0 ? _b : 0) + 1;
-            indeg[t.to] = ((_c = indeg[t.to]) !== null && _c !== void 0 ? _c : 0) + 1;
-        }
-        const chain = [];
-        for (const s of w.states) {
-            if ((s.role === "step" || s.role === "quality") && ((_d = indeg[s.id]) !== null && _d !== void 0 ? _d : 0) <= 1 && ((_e = outd[s.id]) !== null && _e !== void 0 ? _e : 0) <= 1) {
-                chain.push(s.id);
-            }
-        }
-        // pick the two consecutive ones if any
-        let pair = null;
-        for (const t of w.transitions) {
-            if (chain.includes(t.from) && chain.includes(t.to)) {
-                pair = [t.from, t.to];
-                break;
-            }
-        }
-        if (pair) {
-            const grp = pair;
-            const tt = grp.map(x => d.time[x] || 0);
-            const save = tt.reduce((a, b) => a + b, 0) - Math.max(...tt);
-            add({ title: "Run “" + grp.map(x => w.states.find(s => s.id === x).label).join("” ∥ “") + "” in parallel", found: "These steps don’t depend on each other; running them together overlaps their time.",
-                time: save, cost: 0,
-                apply: (o, dd) => { const base = dd.pos[grp[0]]; if (base) {
-                    grp.forEach((x, k) => dd.pos[x] = { x: base.x, y: base.y + k * 64 });
-                } o.bands.push({ label: "parallel", ids: grp }); } });
-        }
-        else
-            add({ title: "No independent steps to overlap", found: "The flow here is a strict sequence — nothing safely overlaps.", time: 0, cost: 0, clarity: true, apply: () => { } });
-    }
-    else if (i === 5) { // find the loops
-        const be = ws_1.backEdges(w);
-        if (be.length) {
-            be.forEach((e) => {
-                const body = ws_1.pathBetween(w, e.to, e.from);
-                const saveC = Math.round(body.reduce((a, x) => a + (d.cost[x] || 0), 0) * 0.15);
-                const saveT = Math.round(body.reduce((a, x) => a + (d.time[x] || 0), 0) * 0.15);
-                add({ title: "Cap the loop “" + e.from + " → " + e.to + "”", found: "Work can cycle through " + body.join(" → ") + " → " + e.to + " with no bound — cap it (e.g. after 2 passes force an exit).",
-                    time: saveT, cost: saveC,
-                    apply: (o) => { o.edge[e.from + "|" + e.on + "|" + e.to] = "cap ≤ 2"; for (const id of body) {
-                        o.flag[id] = { ...(o.flag[id] || {}), color: "#C8842A" };
-                    } } });
-            });
-        }
-        else
-            add({ title: "No unbounded loops", found: "All flow moves forward — no rework cycle to cap.", time: 0, cost: 0, clarity: true, apply: () => { } });
-    }
+}
+function tradeoffText(t) {
+    const share = Math.round(t.completionAfter * 100) + "% of cases finish";
+    return (t.costBefore === null ? dom_1.fmt(t.costAfter) : dom_1.fmt(t.costBefore) + " → " + dom_1.fmt(t.costAfter)) + " per case" + (t.completionAfter > 0.995 ? "; nearly all cases still finish" : ", but only " + share);
 }
 /* ---------- overlay + savings ---------- */
 
@@ -784,7 +744,7 @@ function renderCanvas() {
         root.append(eg);
         const showL = !!badge || !/^event\d+$/.test(t.on) || chosen;
         if (showL) {
-            const txt = badge || t.on;
+            const txt = badge || t.event || t.on;
             const w = Math.max(30, txt.length * 6.2 + 14);
             const g = dom_1.svg("g", { class: "edgelabel" });
             g.append(dom_1.svg("rect", { x: String(lx - w / 2), y: String(ly - 10), width: String(w), height: "20", rx: "10", fill: badge ? "#FBEFD9" : "#ffffff", stroke: chosen ? "#16243B" : (badge ? "#C8842A" : "#e2dcca") }));
@@ -925,7 +885,7 @@ function strategicRows() {
         for (let i = 0; stateCount > 0 && i < 6; i++) {
             computeTool(d, i);
             const ids = (d.toolIds[i] || []).filter(id => !d.overruled.has(id) && d.sugs[id]);
-            const meaningful = ids.filter(id => { const s = d.sugs[id]; return !!s && (s.cost > 0 || s.time > 0 || !s.clarity); });
+            const meaningful = ids.filter(id => d.sugs[id].verdict === "certified" || d.sugs[id].verdict === "refuted");
             meaningful.forEach(id => {
                 const s = d.sugs[id];
                 opportunityCost += s.cost || 0;
@@ -958,7 +918,7 @@ function renderStrategicSidePanel(rows) {
         host.append(dom_1.el("div", { class: "analysisSavingsBox strategicPanelSummary" },
             dom_1.el("div", { class: "analysisSavingsEyebrow" }, "Portfolio lens"),
             dom_1.el("h3", {}, "Across " + rows.length + " open workflow" + (rows.length === 1 ? "" : "s")),
-            dom_1.el("div", { class: "strategicPanelValue" }, dom_1.fmt(totalCost) + " · " + dom_1.fmin(totalTime)),
+            dom_1.el("div", { class: "strategicPanelValue" }, dom_1.fmt(totalCost) + " · " + dom_1.fminSaved(totalTime)),
             dom_1.el("p", { class: "hint" }, "Opportunity estimates are illustrative. Structural findings remain certified in each workflow's analysis.")));
         host.append(dom_1.el("div", { class: "analysisSavingsBox strategicPanelGuide" },
             dom_1.el("div", { class: "analysisSavingsEyebrow" }, "How to use this view"),
@@ -980,6 +940,439 @@ function openStrategicWorkflow(index) {
     showTab("analysis");
 }
 
+function strategicModeTabs() {
+    const tabs = dom_1.el("div", { class: "strategicModeTabs", role: "tablist", "aria-label": "Strategic analysis type" });
+    [["math", "Mathematical analysis"], ["ai", "AI analysis"]].forEach(pair => {
+        const button = dom_1.el("button", { class: "strategicModeTab" + (strategicView === pair[0] ? " on" : ""),
+            role: "tab", "aria-selected": String(strategicView === pair[0]), type: "button" }, pair[1]);
+        button.addEventListener("click", () => {
+            if (strategicView === pair[0])
+                return;
+            strategicView = pair[0];
+            renderSigma();
+            syncStudioControls();
+        });
+        tabs.append(button);
+    });
+    return tabs;
+}
+
+function strategicAiPayload(rows) {
+    const workflows = rows.slice(0, 25).map(r => ({
+        name: r.name,
+        state_count: r.stateCount,
+        transition_count: r.transitionCount,
+        cost_opportunity_illustrative: r.opportunityCost,
+        time_opportunity_minutes_illustrative: r.opportunityTime,
+        applied_cost_illustrative: r.appliedCost,
+        applied_time_minutes_illustrative: r.appliedTime,
+        finding_count: r.findings,
+        applied_finding_count: r.appliedFindings,
+        analysis_coverage_percent: r.coverage,
+        states: (r.d.wf.states || []).slice(0, 120).map(s => ({
+            id: s.id, label: s.label || s.name || s.id, role: s.role || "normal",
+            initial: !!s.initial, accept: !!s.accept, reject: !!s.reject
+        })),
+        transitions: (r.d.wf.transitions || []).slice(0, 300).map(t => ({ from: t.from, event: t.on, to: t.to }))
+    }));
+    return {
+        portfolio: {
+            workflow_count: rows.length,
+            state_count: rows.reduce((sum, r) => sum + r.stateCount, 0),
+            transition_count: rows.reduce((sum, r) => sum + r.transitionCount, 0),
+            cost_opportunity_illustrative: rows.reduce((sum, r) => sum + r.opportunityCost, 0),
+            time_opportunity_minutes_illustrative: rows.reduce((sum, r) => sum + r.opportunityTime, 0),
+            applied_cost_illustrative: rows.reduce((sum, r) => sum + r.appliedCost, 0),
+            applied_time_minutes_illustrative: rows.reduce((sum, r) => sum + r.appliedTime, 0),
+            finding_count: rows.reduce((sum, r) => sum + r.findings, 0),
+            average_analysis_coverage_percent: Math.round(rows.reduce((sum, r) => sum + r.coverage, 0) / Math.max(1, rows.length))
+        },
+        workflows: workflows
+    };
+}
+
+function strategicAiSignature(payload) {
+    return JSON.stringify(payload);
+}
+
+async function runStrategicAi(rows) {
+    if (strategicAiState.status === "running" || !rows.length)
+        return;
+    const payload = strategicAiPayload(rows);
+    const signature = strategicAiSignature(payload);
+    strategicAiSaveMessage = "";
+    strategicAiState = Object.assign({}, strategicAiState, { status: "running", error: "" });
+    renderSigma();
+    try {
+        if (!CTX || !CTX.llm || !CTX.llm.analyzeStrategicPortfolio)
+            throw new Error("AI analysis is unavailable on this server.");
+        const result = await CTX.llm.analyzeStrategicPortfolio(payload);
+        strategicAiState = { status: "success", result: result, signature: signature, error: "",
+            source: "live", reportId: null, createdAt: null, aiGeneratedAt: new Date().toISOString(),
+            mathematicalSnapshot: payload.portfolio, workflowSnapshots: [] };
+        auth_1.logHistory("ai", "Ran AI strategic analysis across " + rows.length + " workflows");
+    }
+    catch (error) {
+        strategicAiState = Object.assign({}, strategicAiState, { status: "error",
+            error: (error && error.message) || "AI analysis could not be completed." });
+    }
+    renderSigma();
+}
+
+function downloadStrategicAiReport(rows) {
+    if (!strategicAiState.result)
+        return;
+    const report = {
+        generated_at: new Date().toISOString(),
+        advisory_notice: "AI-generated optimization guidance. Mathematical values remain illustrative and are not recalculated by AI.",
+        mathematical_snapshot: strategicAiState.mathematicalSnapshot || strategicAiPayload(rows).portfolio,
+        report: strategicAiState.result
+    };
+    const url = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2)], { type: "application/json" }));
+    const link = dom_1.el("a", { href: url, download: "plumbline-ai-optimization-report.json" });
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 0);
+    auth_1.logHistory("download", "Downloaded AI optimization report");
+}
+
+function reportDate(value, fallback) {
+    const date = value ? new Date(value) : null;
+    return date && Number.isFinite(date.getTime()) ? date.toLocaleString() : (fallback || "Unknown date");
+}
+
+function strategicWorkflowSnapshots(rows) {
+    return rows.map((row, index) => ({
+        sourceWorkflowKey: String(row.d.sourceWorkflowId || (row.d.wf && row.d.wf.id) || row.d.id || ("workflow-" + index)),
+        sourceWorkflowId: row.d.sourceWorkflowId || null,
+        sourceVersionId: row.d.sourceWorkflowVersionId || null,
+        name: row.name,
+        workflowCreatedAt: row.d.sourceWorkflowCreatedAt || null,
+        snapshot: ws_1.unified(row.d)
+    }));
+}
+
+async function saveStrategicAiAnalysis(rows) {
+    if (!strategicAiState.result || strategicAiSaving || strategicAiState.reportId)
+        return;
+    if (!CTX || !CTX.auth || !CTX.auth.currentUser || !CTX.auth.currentUser()) {
+        strategicAiSaveMessage = "Sign in to save this analysis to your account.";
+        if (CTX && CTX.auth && CTX.auth.showAuth) CTX.auth.showAuth(true, "login");
+        renderSigma();
+        return;
+    }
+    if (!rows.length) {
+        strategicAiSaveMessage = "This historical report is already saved.";
+        renderSigma();
+        return;
+    }
+    strategicAiSaving = true;
+    strategicAiSaveMessage = "Saving report…";
+    renderSigma();
+    try {
+        const names = rows.map(r => r.name);
+        const saved = await CTX.data.saveAiAnalysisReport({
+            title: names.length === 1 ? names[0] + " optimization report" :
+                "Portfolio optimization · " + names.length + " workflows",
+            report: strategicAiState.result,
+            mathematicalSnapshot: strategicAiState.mathematicalSnapshot || strategicAiPayload(rows).portfolio,
+            inputSignature: strategicAiState.signature,
+            aiGeneratedAt: strategicAiState.aiGeneratedAt,
+            workflows: strategicWorkflowSnapshots(rows)
+        });
+        strategicAiState.reportId = saved.reportId;
+        strategicAiState.createdAt = saved.createdAt;
+        strategicAiState.workflowSnapshots = strategicWorkflowSnapshots(rows);
+        strategicAiSaveMessage = "Saved to Previous AI analyses at " + reportDate(saved.createdAt) + ".";
+        auth_1.logHistory("ai", "Saved AI optimization report for " + rows.length + " workflows");
+    }
+    catch (error) {
+        strategicAiSaveMessage = "Could not save report: " + ((error && error.message) || error);
+    }
+    finally {
+        strategicAiSaving = false;
+        renderSigma();
+    }
+}
+
+function aiReportOverlay(open) {
+    const overlay = dom_1.$("aiReportOverlay");
+    if (overlay) overlay.style.display = open ? "flex" : "none";
+}
+
+function aiReportWorkflowLocations() {
+    const map = new Map();
+    aiReportExplorerState.reports.forEach(report => (report.workflows || []).forEach(workflow => {
+        const key = String(workflow.workflowKey || workflow.workflowId || workflow.name || "workflow");
+        if (!map.has(key)) map.set(key, { key, name: workflow.name || "Untitled workflow", count: 0,
+            workflowCreatedAt: workflow.workflowCreatedAt || null });
+        map.get(key).count += 1;
+    }));
+    return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function aiReportMatchesLocation(report) {
+    if (aiReportExplorerState.workflowKey === "all") return true;
+    return (report.workflows || []).some(workflow =>
+        String(workflow.workflowKey || workflow.workflowId || workflow.name || "workflow") === aiReportExplorerState.workflowKey);
+}
+
+function renderAiReportExplorer() {
+    const tree = dom_1.$("aiReportTree");
+    const places = dom_1.$("aiReportWorkflowPlaces");
+    const openButton = dom_1.$("aiReportOpen");
+    if (!tree || !places) return;
+    places.innerHTML = "";
+    aiReportWorkflowLocations().forEach(location => {
+        const button = dom_1.el("button", { class: "libPlace" + (aiReportExplorerState.workflowKey === location.key ? " on" : ""), type: "button" });
+        button.append(dom_1.el("span", { class: "aiReportFolderIcon", "aria-hidden": "true" }, "▱"),
+            dom_1.el("span", {}, location.name), dom_1.el("small", {}, String(location.count)));
+        button.title = location.workflowCreatedAt ? "Workflow created " + reportDate(location.workflowCreatedAt) : "Saved workflow snapshot";
+        button.addEventListener("click", () => {
+            aiReportExplorerState.workflowKey = location.key;
+            aiReportExplorerState.selectedId = null;
+            renderAiReportExplorer();
+        });
+        places.append(button);
+    });
+    const all = dom_1.$("aiReportAll");
+    if (all) all.classList.toggle("on", aiReportExplorerState.workflowKey === "all");
+    if (dom_1.$("aiReportCount")) dom_1.$("aiReportCount").textContent = String(aiReportExplorerState.reports.length);
+    const location = aiReportExplorerState.workflowKey === "all" ? null :
+        aiReportWorkflowLocations().find(row => row.key === aiReportExplorerState.workflowKey);
+    if (dom_1.$("aiReportLocation")) dom_1.$("aiReportLocation").textContent = location ? location.name : "All analyses";
+
+    const query = aiReportExplorerState.filter.trim().toLowerCase();
+    const visible = aiReportExplorerState.reports.filter(report => aiReportMatchesLocation(report) && (!query ||
+        String(report.title || "").toLowerCase().includes(query) ||
+        (report.workflows || []).some(workflow => String(workflow.name || "").toLowerCase().includes(query))));
+    tree.innerHTML = "";
+    if (!visible.length) {
+        tree.append(dom_1.el("div", { class: "aiReportEmpty" },
+            dom_1.el("strong", {}, aiReportExplorerState.busy ? "Loading analyses…" : "No saved analyses here"),
+            dom_1.el("p", {}, aiReportExplorerState.busy ? "Reading your account history." : "Run an AI analysis, then choose Save AI analysis.")));
+    }
+    visible.forEach(report => {
+        const selected = aiReportExplorerState.selectedId === report.reportId;
+        const row = dom_1.el("div", { class: "aiReportRow" + (selected ? " selected" : ""), role: "option",
+            tabindex: "0", "aria-selected": String(selected) });
+        const identity = dom_1.el("div", { class: "aiReportIdentity" },
+            dom_1.el("span", { class: "aiReportFileIcon", "aria-hidden": "true" }, "✦"),
+            dom_1.el("div", {}, dom_1.el("strong", {}, report.title || "AI optimization report")));
+        const workflowMeta = dom_1.el("div", { class: "aiReportWorkflowMeta" });
+        (report.workflows || []).forEach(workflow => workflowMeta.append(dom_1.el("span", {},
+            (workflow.name || "Workflow") + " · created " + reportDate(workflow.workflowCreatedAt, "date unavailable"))));
+        identity.lastChild.append(workflowMeta);
+        const created = dom_1.el("div", { class: "aiReportCreated" },
+            dom_1.el("strong", {}, reportDate(report.createdAt)),
+            dom_1.el("small", {}, (report.workflowCount || (report.workflows || []).length) + " workflow" +
+                ((report.workflowCount || (report.workflows || []).length) === 1 ? "" : "s")));
+        const action = dom_1.btn("Open", () => loadAiAnalysisReport(report.reportId), "btn ghost tiny");
+        function select() {
+            aiReportExplorerState.selectedId = report.reportId;
+            renderAiReportExplorer();
+        }
+        row.addEventListener("click", select);
+        row.addEventListener("dblclick", () => loadAiAnalysisReport(report.reportId));
+        row.addEventListener("keydown", event => {
+            if (event.key === "Enter") loadAiAnalysisReport(report.reportId);
+            else if (event.key === " ") { event.preventDefault(); select(); }
+        });
+        action.addEventListener("click", event => event.stopPropagation());
+        row.append(identity, created, action);
+        tree.append(row);
+    });
+    if (openButton) openButton.disabled = !aiReportExplorerState.selectedId || aiReportExplorerState.busy;
+}
+
+async function openAiReportExplorer() {
+    if (!CTX || !CTX.auth || !CTX.auth.currentUser || !CTX.auth.currentUser()) {
+        if (CTX && CTX.auth && CTX.auth.showAuth) CTX.auth.showAuth(true, "login");
+        return;
+    }
+    aiReportExplorerState.busy = true;
+    aiReportExplorerState.selectedId = null;
+    aiReportExplorerState.filter = "";
+    aiReportExplorerState.workflowKey = "all";
+    if (dom_1.$("aiReportSearch")) dom_1.$("aiReportSearch").value = "";
+    aiReportOverlay(true);
+    renderAiReportExplorer();
+    try {
+        aiReportExplorerState.reports = await CTX.data.listAiAnalysisReports(250);
+        if (dom_1.$("aiReportStatus")) dom_1.$("aiReportStatus").textContent =
+            aiReportExplorerState.reports.length + " saved analysis" + (aiReportExplorerState.reports.length === 1 ? "" : "es");
+    }
+    catch (error) {
+        aiReportExplorerState.reports = [];
+        if (dom_1.$("aiReportStatus")) dom_1.$("aiReportStatus").textContent =
+            "Could not load analyses: " + ((error && error.message) || error);
+    }
+    finally {
+        aiReportExplorerState.busy = false;
+        renderAiReportExplorer();
+    }
+}
+
+async function loadAiAnalysisReport(reportId) {
+    if (!reportId || aiReportExplorerState.busy) return;
+    aiReportExplorerState.busy = true;
+    if (dom_1.$("aiReportStatus")) dom_1.$("aiReportStatus").textContent = "Opening saved analysis…";
+    renderAiReportExplorer();
+    try {
+        const saved = await CTX.data.loadAiAnalysisReport(reportId);
+        strategicAiState = { status: "success", result: saved.report, signature: saved.inputSignature || "", error: "",
+            source: "saved", reportId: saved.reportId, createdAt: saved.createdAt,
+            aiGeneratedAt: saved.aiGeneratedAt, mathematicalSnapshot: saved.mathematicalSnapshot,
+            workflowSnapshots: saved.workflows || [] };
+        strategicAiSaveMessage = "Loaded saved analysis from " + reportDate(saved.createdAt) + ".";
+        strategicView = "ai";
+        ws_1.setActive(-1);
+        aiReportOverlay(false);
+        full();
+    }
+    catch (error) {
+        if (dom_1.$("aiReportStatus")) dom_1.$("aiReportStatus").textContent =
+            "Could not open analysis: " + ((error && error.message) || error);
+    }
+    finally {
+        aiReportExplorerState.busy = false;
+        renderAiReportExplorer();
+    }
+}
+
+function strategicOptimizationActions(actions, portfolio) {
+    const host = dom_1.el("div", { class: "strategicOptimizationActions" });
+    (actions || []).slice().sort((a, b) => (a.sequence || 0) - (b.sequence || 0)).forEach((action, index) => {
+        const card = dom_1.el("article", { class: "strategicOptimizationAction" });
+        const heading = dom_1.el("div", { class: "strategicOptimizationActionHead" },
+            dom_1.el("span", {}, String(action.sequence || index + 1)),
+            dom_1.el("h5", {}, action.change || "Optimization action"));
+        card.append(heading);
+        if (portfolio && Array.isArray(action.workflows) && action.workflows.length) {
+            const workflows = dom_1.el("div", { class: "strategicOptimizationWorkflows" });
+            action.workflows.forEach(name => workflows.append(dom_1.el("span", {}, name)));
+            card.append(workflows);
+        }
+        const details = portfolio
+            ? [["Leverage", action.leverage], ["How", action.how], ["Why", action.reason], ["Measure", action.success_measure]]
+            : [["How", action.how], ["Why", action.reason], ["Measure", action.success_measure]];
+        details.forEach(pair => {
+            // Reports saved before cross-workflow leverage was introduced do
+            // not have this field. Keep those historical reports clean while
+            // requiring it for every newly generated portfolio analysis.
+            if (pair[0] === "Leverage" && !pair[1])
+                return;
+            card.append(dom_1.el("div", { class: "strategicOptimizationDetail" },
+                dom_1.el("strong", {}, pair[0]), dom_1.el("p", {}, pair[1] || "Not specified.")));
+        });
+        host.append(card);
+    });
+    if (!host.childNodes.length)
+        host.append(dom_1.el("p", { class: "hint" }, "No actionable optimization steps were returned. Run the report again."));
+    return host;
+}
+
+function renderStrategicAi(dashboard, rows) {
+    const payload = strategicAiPayload(rows);
+    const signature = strategicAiSignature(payload);
+    const stale = strategicAiState.source === "live" && !!strategicAiState.result && strategicAiState.signature !== signature;
+    const hero = dom_1.el("section", { class: "strategicAiHero" },
+        dom_1.el("div", { class: "strategicHeroCopy" },
+            dom_1.el("div", { class: "strategicEyebrow" }, "Claude advisory review"),
+            dom_1.el("h2", {}, "Interpret the portfolio with AI"),
+            dom_1.el("p", {}, "Claude identifies how the open workflows can reinforce each other through shared capabilities, handoffs, standards, and sequencing. It runs only when you choose Run AI analysis.")));
+    const actionBox = dom_1.el("div", { class: "strategicAiRun" });
+    const run = dom_1.btn(strategicAiState.status === "running" ? "Analyzing…" :
+        (strategicAiState.result ? "Run again" : "Run AI analysis"), () => runStrategicAi(rows), "btn primary");
+    run.disabled = strategicAiState.status === "running" || !rows.length;
+    const actionButtons = dom_1.el("div", { class: "strategicAiRunButtons" }, run);
+    if (strategicAiState.result) {
+        const save = dom_1.btn(strategicAiSaving ? "Saving…" : (strategicAiState.reportId ? "Analysis saved" : "Save AI analysis"),
+            () => saveStrategicAiAnalysis(rows), "btn ghost");
+        save.disabled = strategicAiSaving || strategicAiState.status === "running" || !!strategicAiState.reportId;
+        actionButtons.append(save);
+    }
+    actionButtons.append(dom_1.btn("Previous analyses", openAiReportExplorer, "btn ghost"));
+    actionBox.append(actionButtons,
+        dom_1.el("small", {}, rows.length ? "Manual only · sends the current mathematical summary and workflow structure" :
+            "Open workflows to run a new analysis, or browse account history."));
+    if (strategicAiSaveMessage)
+        actionBox.append(dom_1.el("small", { class: "strategicAiSaveStatus" }, strategicAiSaveMessage));
+    hero.append(actionBox);
+    dashboard.append(hero);
+
+    if (strategicAiState.status === "running")
+        dashboard.append(dom_1.el("section", { class: "strategicAiStatus", role: "status" },
+            dom_1.el("span", { class: "strategicAiSpinner", "aria-hidden": "true" }),
+            dom_1.el("div", {}, dom_1.el("strong", {}, "Claude is reviewing the open workflows"),
+                dom_1.el("p", {}, "You can leave this view; the result will appear when it is ready."))));
+    if (strategicAiState.status === "error")
+        dashboard.append(dom_1.el("section", { class: "strategicAiError", role: "alert" },
+            dom_1.el("strong", {}, "AI analysis did not run"), dom_1.el("p", {}, strategicAiState.error)));
+
+    const result = strategicAiState.result;
+    if (!result && strategicAiState.status !== "running" && strategicAiState.status !== "error")
+        dashboard.append(dom_1.el("section", { class: "strategicAiEmpty" },
+            dom_1.el("div", { class: "strategicAiIcon", "aria-hidden": "true" }, "✦"),
+            dom_1.el("h3", {}, "No AI analysis has been run"),
+            dom_1.el("p", {}, "Your workflows remain in the normal app flow until you press Run AI analysis.")));
+    if (result) {
+        const resultBox = dom_1.el("section", { class: "strategicAiResult" });
+        if (strategicAiState.source === "saved") {
+            const context = dom_1.el("div", { class: "strategicAiSavedContext", role: "status" },
+                dom_1.el("strong", {}, "Historical report · saved " + reportDate(strategicAiState.createdAt)));
+            const workflows = dom_1.el("div", { class: "strategicAiSavedWorkflows" });
+            (strategicAiState.workflowSnapshots || []).forEach(workflow => workflows.append(dom_1.el("span", {},
+                (workflow.name || "Workflow") + " · created " + reportDate(workflow.workflowCreatedAt, "date unavailable"))));
+            context.append(workflows, dom_1.el("small", {}, "This report uses preserved workflow snapshots and remains available if the live workflows change or are deleted."));
+            resultBox.append(context);
+        }
+        if (stale)
+            resultBox.append(dom_1.el("div", { class: "strategicAiStale", role: "status" },
+                "Workflows have changed since this review. Run again to refresh it."));
+        const reportHead = dom_1.el("div", { class: "strategicAiReportHead" },
+            dom_1.el("div", {}, dom_1.el("div", { class: "strategicEyebrow" }, "AI optimization report"),
+                dom_1.el("h3", {}, "How the workflows can improve each other")));
+        reportHead.append(dom_1.btn("Download report", () => downloadStrategicAiReport(rows), "btn ghost"));
+        resultBox.append(reportHead, dom_1.el("div", { class: "strategicEyebrow" }, "Executive summary"),
+            dom_1.el("p", { class: "strategicAiSummary" }, result.executive_summary || "No summary was returned."));
+
+        const together = result.portfolio_optimization || {};
+        const portfolioPlan = dom_1.el("section", { class: "strategicOptimizationPlan strategicPortfolioPlan" },
+            dom_1.el("div", { class: "strategicOptimizationPlanHead" },
+                dom_1.el("div", {}, dom_1.el("div", { class: "strategicEyebrow" }, "Cross-workflow leverage plan"),
+                    dom_1.el("h4", {}, "Optimize the workflows as one portfolio")),
+                dom_1.el("p", {}, together.objective || "Coordinate shared capabilities and improvements across the portfolio.")));
+        portfolioPlan.append(strategicOptimizationActions(together.actions, true));
+        resultBox.append(portfolioPlan);
+
+        const priorities = dom_1.el("div", { class: "strategicAiPriorities" });
+        (result.priorities || []).forEach((item, index) => priorities.append(dom_1.el("article", {},
+            dom_1.el("span", {}, String(index + 1)),
+            dom_1.el("div", {}, dom_1.el("h4", {}, item.title || "Priority"),
+                dom_1.el("small", {}, item.workflow || "Portfolio-wide"),
+                dom_1.el("p", {}, item.rationale || "")))));
+        if (priorities.childNodes.length)
+            resultBox.append(dom_1.el("div", { class: "strategicSectionHead strategicAiSectionHead" },
+                dom_1.el("div", {}, dom_1.el("div", { class: "strategicEyebrow" }, "Cross-workflow priorities"), dom_1.el("h3", {}, "Where coordination creates value"))), priorities);
+        const lists = dom_1.el("div", { class: "strategicAiLists" });
+        [["Patterns", result.patterns], ["Risks and questions", result.risks]].forEach(pair => {
+            const article = dom_1.el("article", {}, dom_1.el("h3", {}, pair[0]));
+            const list = dom_1.el("ul", {});
+            (pair[1] || []).forEach(item => list.append(dom_1.el("li", {}, item)));
+            if (!list.childNodes.length)
+                list.append(dom_1.el("li", {}, "None identified from the supplied data."));
+            article.append(list);
+            lists.append(article);
+        });
+        resultBox.append(lists);
+        dashboard.append(resultBox);
+    }
+    dashboard.append(dom_1.el("p", { class: "strategicDisclaimer" },
+        "AI analysis is advisory. Claude interprets the supplied mathematical results; it does not recalculate them, certify findings, or make changes to workflows."));
+}
+
 function renderSigma() {
     setAnalysisPanMode(false);
     const scroll = dom_1.$("cvscroll");
@@ -996,11 +1389,20 @@ function renderSigma() {
     box.style.display = "block";
     box.innerHTML = "";
     const docs = ws_1.getDocs();
+    const dashboard = dom_1.el("div", { class: "strategicDashboard" });
+    dashboard.append(strategicModeTabs());
     if (!docs.length) {
-        box.append(dom_1.el("div", { class: "strategicEmpty" },
+        if (strategicView === "ai") {
+            renderStrategicAi(dashboard, []);
+            box.append(dashboard);
+            renderStrategicSidePanel([]);
+            return;
+        }
+        dashboard.append(dom_1.el("div", { class: "strategicEmpty" },
             dom_1.el("div", { class: "strategicMark" }, "Σ"),
             dom_1.el("h2", {}, "Strategic value starts with a workflow"),
             dom_1.el("p", {}, "Create, open, or add an example workflow to compare opportunities across your portfolio.")));
+        box.append(dashboard);
         renderStrategicSidePanel([]);
         return;
     }
@@ -1013,12 +1415,16 @@ function renderSigma() {
     const appliedTime = rows.reduce((sum, r) => sum + r.appliedTime, 0);
     const averageCoverage = Math.round(rows.reduce((sum, r) => sum + r.coverage, 0) / rows.length);
 
-    const dashboard = dom_1.el("div", { class: "strategicDashboard" });
+    if (strategicView === "ai") {
+        renderStrategicAi(dashboard, rows);
+        box.append(dashboard);
+        return;
+    }
     const hero = dom_1.el("section", { class: "strategicHero" });
     const heroCopy = dom_1.el("div", { class: "strategicHeroCopy" },
-        dom_1.el("div", { class: "strategicEyebrow" }, "Portfolio intelligence"),
-        dom_1.el("h2", {}, "Strategic value across open workflows"),
-        dom_1.el("p", {}, "Compare the opportunity identified by all six Plumbline checks with the value already applied to each workflow."));
+        dom_1.el("div", { class: "strategicEyebrow" }, "Deterministic portfolio calculation"),
+        dom_1.el("h2", {}, "Mathematical analysis across open workflows"),
+        dom_1.el("p", {}, "Compare locally calculated cost, time, findings, and coverage. This view uses workflow data and fixed Plumbline rules—no AI is called."));
     const heroActions = dom_1.el("div", { class: "strategicHeroActions" });
     heroActions.append(dom_1.btn("Apply across workflows", applyAll, "btn primary"));
     heroActions.append(dom_1.btn("Export summary", downloadCurrent, "btn ghost"));
@@ -1028,7 +1434,7 @@ function renderSigma() {
     const metrics = dom_1.el("section", { class: "strategicMetrics", "aria-label": "Portfolio totals" });
     [["Open workflows", String(rows.length), rows.reduce((sum, r) => sum + r.stateCount, 0) + " total states"],
         ["Cost opportunity", dom_1.fmt(totalCost), dom_1.fmt(appliedCost) + " applied"],
-        ["Time opportunity", dom_1.fmin(totalTime), dom_1.fmin(appliedTime) + " applied"],
+        ["Time opportunity", dom_1.fminSaved(totalTime), dom_1.fminSaved(appliedTime) + " applied"],
         ["Analysis coverage", averageCoverage + "%", totalFindings + " finding" + (totalFindings === 1 ? "" : "s")]
     ].forEach((m, i) => metrics.append(dom_1.el("article", { class: "strategicMetric metric" + (i + 1) },
         dom_1.el("span", {}, m[0]), dom_1.el("strong", {}, m[1]), dom_1.el("small", {}, m[2]))));
@@ -1070,8 +1476,8 @@ function renderSigma() {
             dom_1.el("span", { class: "strategicRank" }, String(rank + 1)),
             dom_1.el("div", {}, dom_1.el("h4", {}, r.name), dom_1.el("p", {}, r.stateCount + " states · " + r.transitionCount + " transitions · " + r.findings + " findings")));
         const value = dom_1.el("div", { class: "strategicWorkflowValue" },
-            dom_1.el("div", {}, dom_1.el("span", {}, "Opportunity"), dom_1.el("strong", {}, dom_1.fmt(r.opportunityCost) + " · " + dom_1.fmin(r.opportunityTime))),
-            dom_1.el("div", {}, dom_1.el("span", {}, "Applied"), dom_1.el("strong", {}, dom_1.fmt(r.appliedCost) + " · " + dom_1.fmin(r.appliedTime))));
+            dom_1.el("div", {}, dom_1.el("span", {}, "Opportunity"), dom_1.el("strong", {}, dom_1.fmt(r.opportunityCost) + " · " + dom_1.fminSaved(r.opportunityTime))),
+            dom_1.el("div", {}, dom_1.el("span", {}, "Applied"), dom_1.el("strong", {}, dom_1.fmt(r.appliedCost) + " · " + dom_1.fminSaved(r.appliedTime))));
         const progressFill = dom_1.el("i", {});
         progressFill.style.width = r.coverage + "%";
         const coverage = dom_1.el("div", { class: "strategicCoverage" },
@@ -1090,9 +1496,9 @@ function renderSigma() {
         dom_1.el("div", { class: "strategicEyebrow" }, "Portfolio signals"),
         dom_1.el("div", { class: "strategicInsightGrid" },
             dom_1.el("article", {}, dom_1.el("span", {}, "Largest cost opportunity"), dom_1.el("strong", {}, costLeader.name), dom_1.el("small", {}, dom_1.fmt(costLeader.opportunityCost) + " illustrative")),
-            dom_1.el("article", {}, dom_1.el("span", {}, "Largest time opportunity"), dom_1.el("strong", {}, timeLeader.name), dom_1.el("small", {}, dom_1.fmin(timeLeader.opportunityTime) + " illustrative")),
+            dom_1.el("article", {}, dom_1.el("span", {}, "Largest time opportunity"), dom_1.el("strong", {}, timeLeader.name), dom_1.el("small", {}, dom_1.fminSaved(timeLeader.opportunityTime) + " illustrative")),
             dom_1.el("article", {}, dom_1.el("span", {}, "Needs the most analysis"), dom_1.el("strong", {}, coverageLeader.name), dom_1.el("small", {}, coverageLeader.completedTools + " of 6 checks applied"))));
-    dashboard.append(insights, dom_1.el("p", { class: "strategicDisclaimer" }, "Savings are assumption-based estimates. Open a workflow to inspect its lemma-certified and refuted structural findings."));
+    dashboard.append(insights, dom_1.el("p", { class: "strategicDisclaimer" }, "This view is purely mathematical and does not call AI. Savings are assumption-based estimates; open a workflow to inspect its formally certified or refuted structural findings."));
     box.append(dashboard);
 }
 /* ---------- right panel: Tools / Table / JSON / Analysis ---------- */
@@ -1117,7 +1523,7 @@ function renderTools() {
     }
     const d = ws_1.D();
     const { c, t } = ws_1.totals(d);
-    box.append(dom_1.el("div", { class: "savebar" }, "Applied savings: ", dom_1.el("b", {}, dom_1.fmt(c)), "  ·  ", dom_1.el("b", {}, dom_1.fmin(t)), dom_1.el("span", { class: "ill" }, " illustrative")));
+    box.append(dom_1.el("div", { class: "savebar" }, "Applied savings: ", dom_1.el("b", {}, dom_1.fmt(c)), "  ·  ", dom_1.el("b", {}, dom_1.fminSaved(t)), dom_1.el("span", { class: "ill" }, " illustrative")));
     const list = [0, 1, 2, 3, 4, 5].filter(i => ws_1.toolActive(d, i));
     if (!list.length) {
         box.append(dom_1.el("p", { class: "hint" }, "Run a tool below, or “Apply all improvements”. Each finding can be overruled."));
@@ -1134,7 +1540,7 @@ function renderTools() {
             const row = dom_1.el("div", { class: "sug" + (overr ? " overr" : "") });
             row.append(dom_1.el("div", { class: "sugtitle" }, s.title));
             row.append(dom_1.el("p", { class: "sugfound" }, s.found));
-            const gain = s.clarity ? "clarity — the map itself" : ((s.cost ? "+ " + dom_1.fmt(s.cost) : "") + (s.cost && s.time ? "  ·  " : "") + (s.time ? dom_1.fmin(s.time) + " saved" : ""));
+            const gain = s.verdict === "refuted" ? "refuted — no saving" : s.verdict === "needs" ? "no claim" : s.tradeoff ? "trade-off, not counted" : s.clarity ? "clarity — the map itself" : ((s.cost ? "+ " + dom_1.fmt(s.cost) : "") + (s.cost && s.time ? "  ·  " : "") + (s.time ? dom_1.fminSaved(s.time) + (s.time > 0 ? " saved" : "") : ""));
             row.append(dom_1.el("div", { class: "suggain" }, gain || "—", dom_1.el("span", { class: "money" }, meta.money)));
             const t2 = dom_1.el("button", { class: "btn tiny " + (overr ? "" : "on") }, overr ? "Overruled — restore" : "Accept ✓ (overrule)");
             t2.addEventListener("click", () => { if (overr)
@@ -1231,7 +1637,7 @@ function transRow(d, i) {
     const t = d.wf.transitions[i];
     const tr = dom_1.el("tr");
     tr.append(dom_1.td(ssel(d, t.from, v => { d.wf.transitions[i].from = v; ws_1.commit(); })));
-    tr.append(dom_1.td(dom_1.inp(t.on, v => { d.wf.transitions[i].on = v; ws_1.commit(); })));
+    tr.append(dom_1.td(dom_1.inp(t.on, v => { ws_1.setEventName(d.wf.transitions[i], v); ws_1.commit(); })));
     tr.append(dom_1.td(ssel(d, t.to, v => { d.wf.transitions[i].to = v; ws_1.commit(); })));
     tr.append(dom_1.td(dom_1.btn("✕", () => { d.wf.transitions.splice(i, 1); ws_1.commit(); }, "btn tiny")));
     return tr;
@@ -1280,7 +1686,7 @@ function stepSavingsRows(d) {
     const rows = [];
     if (!d || !d.wf || !Array.isArray(d.wf.states) || !d.wf.states.length) {
         for (let i = 0; i < 6; i++)
-            rows.push({ index: i, step: i + 1, name: (presets_1.TOOL_META[i] && presets_1.TOOL_META[i].name) || ("Tool " + (i + 1)), cost: 0, time: 0, count: 0, status: "not run", result: "Add workflow steps", applied: false });
+            rows.push({ index: i, step: i + 1, name: (presets_1.TOOL_META[i] && presets_1.TOOL_META[i].name) || ("Tool " + (i + 1)), cost: 0, time: 0, count: 0, status: "not run", certified: 0, refuted: 0, headline: "", why: "", result: "Add workflow steps", applied: false });
         return rows;
     }
     for (let i = 0; i < 6; i++) {
@@ -1291,8 +1697,11 @@ function stepSavingsRows(d) {
         const source = applied.length ? applied : usable;
         const cost = source.reduce((sum, id) => { var _a; return sum + (((_a = d.sugs[id]) === null || _a === void 0 ? void 0 : _a.cost) || 0); }, 0);
         const time = source.reduce((sum, id) => { var _a; return sum + (((_a = d.sugs[id]) === null || _a === void 0 ? void 0 : _a.time) || 0); }, 0);
-        const count = source.filter(id => { const s = d.sugs[id]; return !!s && (s.cost > 0 || s.time > 0 || !s.clarity); }).length;
+        const all = usable.map(id => d.sugs[id]);
+        const certified = all.filter(s => s.verdict === "certified").length, refuted = all.filter(s => s.verdict === "refuted").length;
+        const count = certified + refuted;
         const positive = cost > 0 || time > 0;
+        const trade = source.map(id => d.sugs[id].tradeoff).find(Boolean);
         rows.push({
             index: i,
             step: i + 1,
@@ -1301,7 +1710,10 @@ function stepSavingsRows(d) {
             time,
             count,
             status: applied.length ? "applied" : "available",
-            result: positive ? "Saving found" : (count ? "Finding only" : "Clean check"),
+            certified, refuted, trade,
+            headline: (all.find(s => s.verdict === "certified") || all.find(s => s.verdict === "refuted") || all[0] || { title: "" }).title,
+            why: all.map(s => s.title + ". " + s.found).join("\n\n"),
+            result: count ? [certified ? certified + " certified" : "", refuted ? refuted + " refuted" : ""].filter(Boolean).join(" · ") : (all.some(s => s.verdict === "needs") ? "No claim" : "Clean check"),
             applied: applied.length > 0
         });
     }
@@ -1324,18 +1736,25 @@ function renderAnalysisSavings(d) {
     const rows = stepSavingsRows(d);
     const totalCost = rows.reduce((a, r) => a + r.cost, 0), totalTime = rows.reduce((a, r) => a + r.time, 0);
     const box = dom_1.el("div", { class: "analysisSavingsBox" });
-    box.append(dom_1.el("div", { class: "analysisSavingsTop" }, dom_1.el("div", {}, dom_1.el("div", { class: "analysisSavingsEyebrow" }, "Six-step savings"), dom_1.el("h3", {}, "Savings result by Plumbline step")), dom_1.el("div", { class: "analysisSavingsTotal" }, dom_1.el("b", {}, dom_1.fmt(totalCost)), dom_1.el("span", {}, " · " + dom_1.fmin(totalTime) + " illustrative"))));
+    box.append(dom_1.el("div", { class: "analysisSavingsTop" }, dom_1.el("div", {}, dom_1.el("div", { class: "analysisSavingsEyebrow" }, "Six-step results"), dom_1.el("h3", {}, "Savings per case, from certified changes")), dom_1.el("div", { class: "analysisSavingsTotal" }, dom_1.el("b", {}, dom_1.fmt(totalCost)), dom_1.el("span", {}, " · " + dom_1.fminSaved(totalTime) + " (illustrative)"))));
     const grid = dom_1.el("div", { class: "analysisStepGrid" });
     rows.forEach(r => {
-        const card = dom_1.el("div", { class: "analysisStepCard" + (r.cost || r.time ? " hasSaving" : "") });
+        const card = dom_1.el("div", { class: "analysisStepCard" + (r.cost || r.time ? " hasSaving" : ""), title: r.why });
         card.append(dom_1.el("div", { class: "analysisStepHead" }, dom_1.el("span", {}, "Step " + r.step), dom_1.el("em", {}, r.status)));
         card.append(dom_1.el("strong", {}, r.name));
         card.append(dom_1.el("div", { class: "analysisStepResult" }, r.result));
-        card.append(dom_1.el("div", { class: "analysisStepGain" }, (r.cost ? dom_1.fmt(r.cost) : "$0"), " · ", (r.time ? dom_1.fmin(r.time) : "0 min")));
-        card.append(dom_1.el("div", { class: "analysisStepMeta" }, r.count + " finding" + (r.count === 1 ? "" : "s")));
+        if (r.trade) {
+            card.append(dom_1.el("div", { class: "analysisStepGain" }, "Trade-off, not counted"));
+            card.append(dom_1.el("div", { class: "analysisStepMeta" }, tradeoffText(r.trade)));
+        }
+        else {
+            card.append(dom_1.el("div", { class: "analysisStepGain" }, r.count ? dom_1.fmt(r.cost) + " · " + dom_1.fminSaved(r.time) : "—"));
+            card.append(dom_1.el("div", { class: "analysisStepMeta" }, r.headline));
+        }
         const action = dom_1.el("button", { class: "analysisStepApply" + (r.applied ? " on" : "") }, r.applied ? "Remove from graph" : "Apply to graph");
         action.addEventListener("click", (ev) => { ev.stopPropagation(); runTool(r.index); });
-        card.append(action);
+        if (r.certified || r.applied)
+            card.append(action);
         grid.append(card);
     });
     box.append(grid);
@@ -1392,7 +1811,7 @@ function runAnalysis() {
         return;
     }
     const w = r.value;
-    const report = (0, io_1.runPipeline)(w, { stepCost: d.cost, branchProb: d.branch }, lemma_1.check);
+    const report = (0, io_1.runPipeline)(w, { stepCost: d.cost, branchProb: d.branch }, lemma_1.check, engineOptions(d));
     dom_1.$("results").srcdoc = (0, app_1.appToHtml)((0, app_1.buildView)(w, report));
 }
 /* ---------- database-backed accounts + saved workflows (PlumblineData) ----------
@@ -1576,7 +1995,9 @@ function renderInspector() {
         }
         box.append(dom_1.el("h3", {}, "Transition"));
         box.append(dom_1.el("label", { class: "fld" }, dom_1.el("span", {}, "from"), ssel(d, f, v => { d.wf.transitions[i].from = v; ws_1.commit(); })));
-        box.append(fieldRow("on", d.wf.transitions[i].on, v => { d.wf.transitions[i].on = v; ws_1.commit(); }));
+        box.append(fieldRow("on", d.wf.transitions[i].on, v => { ws_1.setEventName(d.wf.transitions[i], v); ws_1.commit(); }));
+        if (d.wf.transitions[i].event)
+            box.append(dom_1.el("p", { class: "muted" }, "Drawn as: " + d.wf.transitions[i].event));
         box.append(dom_1.el("label", { class: "fld" }, dom_1.el("span", {}, "to"), ssel(d, t2, v => { d.wf.transitions[i].to = v; ws_1.commit(); })));
         box.append(dom_1.btn("Delete", () => { d.wf.transitions.splice(i, 1); ws_1.setSel(null); ws_1.commit(); }, "btn tiny"));
     }
@@ -1648,9 +2069,12 @@ function syncStudioControls() {
     if (all) {
         all.textContent = strategic ? "Apply across workflows" : "Apply all improvements";
         all.title = strategic ? "Apply all six checks to every open workflow" : "Apply all six checks to this workflow";
+        all.hidden = strategic && strategicView === "ai";
     }
-    if (download)
+    if (download) {
         download.textContent = strategic ? "Export summary" : "Download";
+        download.hidden = strategic && strategicView === "ai";
+    }
     ["btnAdd", "btnFill", "btnEstimate", "btnSaveStudio"].forEach(id => {
         const control = dom_1.$(id);
         if (control)
@@ -1794,8 +2218,11 @@ function full() { renderWfBar(); if (ws_1.getActive() === -1) {
 
 /* main.ts:2466-2556 */  /* HOOK: see PHASE1_ASSIGNMENT.md */
 function init() {
-    ws_1.setDocs([]);
-    ws_1.setActive(-2);
+    /* Editor and Analysis share workspace.docs[]. Do not erase workflows that
+       were opened in the Editor before Analysis is mounted for the first time.
+       Only put a genuinely empty workspace into its blank sentinel state. */
+    if (!ws_1.getDocs().length)
+        ws_1.setActive(-2);
     /* setupEditorSync() moved to editor.ts init(), called from ui-boot:
        the listener must exist from boot, not from a screen mount. */
     setupAnalysisPanZoom();
@@ -1838,6 +2265,26 @@ function init() {
     dom_1.$("btnAll").addEventListener("click", applyAll);
     dom_1.$("btnLoadJson").addEventListener("click", loadJson);
     dom_1.$("btnDownload").addEventListener("click", downloadCurrent);
+    if (dom_1.$("aiReportClose")) dom_1.$("aiReportClose").addEventListener("click", () => aiReportOverlay(false));
+    if (dom_1.$("aiReportAll")) dom_1.$("aiReportAll").addEventListener("click", () => {
+        aiReportExplorerState.workflowKey = "all";
+        aiReportExplorerState.selectedId = null;
+        renderAiReportExplorer();
+    });
+    if (dom_1.$("aiReportSearch")) dom_1.$("aiReportSearch").addEventListener("input", event => {
+        aiReportExplorerState.filter = event.target.value || "";
+        aiReportExplorerState.selectedId = null;
+        renderAiReportExplorer();
+    });
+    if (dom_1.$("aiReportOpen")) dom_1.$("aiReportOpen").addEventListener("click", () =>
+        loadAiAnalysisReport(aiReportExplorerState.selectedId));
+    if (dom_1.$("aiReportOverlay")) dom_1.$("aiReportOverlay").addEventListener("click", event => {
+        if (event.target === dom_1.$("aiReportOverlay")) aiReportOverlay(false);
+    });
+    document.addEventListener("keydown", event => {
+        if (event.key === "Escape" && dom_1.$("aiReportOverlay") && dom_1.$("aiReportOverlay").style.display !== "none")
+            aiReportOverlay(false);
+    });
     dom_1.$("fileWf").addEventListener("change", e => { var _a; const f = (_a = e.target.files) === null || _a === void 0 ? void 0 : _a[0]; if (f)
         f.text().then(txt => ws_1.ingest(ws_1.safe(txt), "Upload")); });
     document.querySelectorAll("[data-tool]").forEach(b => b.addEventListener("click", () => runTool(+b.getAttribute("data-tool"))));
@@ -1872,22 +2319,6 @@ function init() {
     auth_1.renderUserBadge();
 }
 
-/* main.ts:2557-2570 */
-function boot() { try {
-    init();
-}
-catch (err) {
-    const b = document.getElementById("err");
-    if (b) {
-        b.style.display = "block";
-        b.textContent = "Studio failed to start: " + String(err && err.message || err);
-    }
-} }
-document.addEventListener("DOMContentLoaded", boot);
-if (document.readyState !== "loading")
-    boot();
-
-
 /* ---------------------------------------------------------------------------
  * Module contract
  *
@@ -1908,20 +2339,79 @@ if (document.readyState !== "loading")
  * -------------------------------------------------------------------------*/
 function page() { return document.getElementById("studioPage"); }
 
+function adminWorkflowAccess(documentModel) {
+  return documentModel && (documentModel.adminWorkflowAccess ||
+    documentModel.adminWorkflowEdit || documentModel.adminWorkflowView);
+}
+
+function renderMaintenanceEditMode() {
+  var banner = document.getElementById("maintenanceEditBanner");
+  if (!banner) return;
+  var documentModel = ws_1.getActive() >= 0 ? ws_1.D() : null;
+  var access = adminWorkflowAccess(documentModel);
+  var readOnly = !!(access && access.mode === "view");
+  banner.hidden = !access;
+  banner.classList.toggle("readOnly", readOnly);
+  banner.textContent = access
+    ? (readOnly
+      ? "Viewing @" + access.ownerUsername + " · Read-only database version " +
+        (access.versionNumber || "—")
+      : "Editing @" + access.ownerUsername + " · Save creates database version " +
+        ((Number(access.versionNumber) || 0) + 1))
+    : "";
+}
+
+function applyMaintenanceAccessMode() {
+  var studio = page();
+  if (!studio) return;
+  var documentModel = ws_1.getActive() >= 0 ? ws_1.D() : null;
+  var access = adminWorkflowAccess(documentModel);
+  var readOnly = !!(access && access.mode === "view");
+  studio.classList.toggle("maintenanceReadOnly", readOnly);
+  [
+    "btnSaveStudio", "btnAll", "btnNew", "btnAdd", "exampleSel", "btnFill",
+    "btnEstimate", "fileWf", "btnAddState", "ctAddTrans", "ctDelete",
+    "btnTidy", "btnLoadJson"
+  ].forEach(function (id) {
+    var control = document.getElementById(id);
+    if (control) control.disabled = readOnly;
+  });
+  var save = document.getElementById("btnSaveStudio");
+  if (save) {
+    save.textContent = readOnly ? "Read-only" : "Save";
+    save.title = readOnly ? "View mode cannot save changes." : "";
+  }
+  studio.querySelectorAll("#editor input,#editor select,#editor textarea,#editor button," +
+    "#inspector input,#inspector select,#inspector textarea,#inspector button," +
+    ".analysisStepApply,[data-tool]").forEach(function (control) {
+      control.disabled = readOnly;
+    });
+}
+
 /* The change hook. This is full() WITHOUT its trailing persist(): workspace
  * owns persistence now and calls persist() itself inside commit(). Leaving the
  * call here would persist twice per commit. */
 function renderAll() {
+  renderMaintenanceEditMode();
   renderWfBar();
-  if (ws_1.getActive() === -1) { renderSigma(); syncToolButtons(); return; }
+  if (ws_1.getActive() === -1) {
+    renderSigma(); syncToolButtons(); applyMaintenanceAccessMode(); return;
+  }
   renderCanvas(); renderTable(); renderInspector();
   syncJson(); renderTools(); syncToolButtons();
+  applyMaintenanceAccessMode();
 }
 
 exports["default"] = {
   mount: function (outlet, params, ctx) {
     this.ctx = ctx;
     CTX = ctx;
+    /* Maintenance can load a user's workflow before Analysis has ever been
+     * mounted. init() normally resets the workspace on its first run, so hold
+     * that explicit document across initialization. */
+    var pendingCandidate = ws_1.getActive() >= 0 ? ws_1.D() : null;
+    var pendingAdminDocument = adminWorkflowAccess(pendingCandidate)
+      ? pendingCandidate : null;
 
     /* Let editor.ts reach this screen without requiring it (avoids a cycle). */
     if (ed_1.setAnalysisHooks) ed_1.setAnalysisHooks({
@@ -1939,6 +2429,12 @@ exports["default"] = {
     if (!initialised) {
       initialised = true;
       init();
+      if (pendingAdminDocument) {
+        ws_1.setDocs([pendingAdminDocument]);
+        ws_1.setActive(0);
+        ws_1.setSel(null);
+        ws_1.setLastTool(-2);
+      }
       /* Saving and exploring use the same focused dialogs as the Editor. */
       var save = dom_1.$("btnSaveStudio");
       if (save) save.addEventListener("click", function () {
@@ -1974,7 +2470,13 @@ exports["default"] = {
      * ignores incoming editor data unless #studioPage is visible - and AFTER
      * setAnalysisHooks, because importEditorData renders through those hooks.
      * ------------------------------------------------------------------- */
-    try { ed_1.requestEditorSync({ openAnalysis: true }); } catch (e) { }
+    /* A superuser workflow opened from Maintenance is already the explicit
+     * source of truth. Pulling the iframe here would replace it with whatever
+     * the editor happened to show previously. */
+    var activeDocument = ws_1.getActive() >= 0 ? ws_1.D() : null;
+    if (!adminWorkflowAccess(activeDocument)) {
+      try { ed_1.requestEditorSync({ openAnalysis: true }); } catch (e) { }
+    }
 
     renderAll();
   },
@@ -2001,4 +2503,3 @@ exports.runTool      = runTool;
    "@plumbline/lemma":"packages/lemma/src/index.ts",
    "@plumbline/core":"packages/core/src/index.ts",
    "./presets":"studio/presets.ts"});
-

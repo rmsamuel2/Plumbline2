@@ -18,6 +18,7 @@ const fmt = (n) => "$" + Math.round(n).toLocaleString();
 
 /* main.ts:19-19 */
 const fmin = (n) => Math.round(n) + " min";
+const fminSaved = (n) => n < 0 ? Math.round(-n) + " min longer" : fmin(n);
 
 /* main.ts:30-30 */
 function $(id) { return document.getElementById(id); }
@@ -83,6 +84,7 @@ function fieldNum(l, v, on) { const i = el("input", { type: "number", value: Str
 /* ---- exports ---- */
 exports["fmt"] = fmt;
 exports["fmin"] = fmin;
+exports["fminSaved"] = fminSaved;
 exports["$"] = $;
 exports["flash"] = flash;
 exports["el"] = el;

@@ -1,3 +1,22 @@
+# Plumbline — checked findings and priced savings (2026-12)
+
+Savings cards and the report now come from one call, `PlumblineEngine.improvements()`:
+each finding is proposed, checked by the Lemma kernel, then priced on the changed workflow.
+
+- **Zoom out** certifies a grouping only if the stage picture keeps the behaviour exactly.
+- **Spot duplicates** ignores unreachable steps; a dead step saves $0 per case.
+- **Plan vs. reality** and **Move the decision** make no claim: they need an event log / a second design.
+- **Run in parallel** needs dependencies declared in the editor. Two arrows out of a step are a choice, not parallel work.
+- **Find the loops** offers a certified cap (2 passes by default) with its cost and the share of cases that still finish. It is a trade-off, never counted as a saving.
+- **Checker** (lemma-ref 0.2.0, lemma-monoid 1.1.0): no longer accepts groupings where only one step can move, re-checks reachability from the witness, and tells apart redesigns that swap event names.
+- **Server**: `POST /api/llm` needs sign-in, has a per-user hourly limit (`LLM_REQUESTS_PER_HOUR`) and a size limit, and ignores a model named by the caller.
+
+- **Repeated event names** (engine 2.1.1): when two arrows with one event leave a box, the second gets a
+  numbered name that is used nowhere else in the drawing, and the drawn name is kept beside it and listed in the
+  report. The canvas and the sync back to the editor now use the same naming, so a third such arrow is no longer lost.
+
+Tests (no packages to install beyond the server's own): `node --test "tests/*.test.js"`
+
 # Plumbline — Workflow Editor screen changes (2026-07)
 
 These files replace the same-named files in `PlumblineBuild1`. Copy each one over

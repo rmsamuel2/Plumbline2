@@ -31,7 +31,7 @@ window.PlumblineEngine = (function () {
 
   var engine = {
     /* ---- version / trust metadata -------------------------------------- */
-    get version()      { return "plumbline-engine@2.0.0"; },
+    get version()      { return "plumbline-engine@2.1.1"; },
     get lemmaVersion() { return _lemma().VERSION; },
 
     /* ---- true monoid math (window.PlumblineMonoid; lazy so load order is
@@ -43,7 +43,7 @@ window.PlumblineEngine = (function () {
     syntacticMonoid: function (wf) { return window.PlumblineMonoid.syntacticMonoid(wf); },
     // Run the six tools as monoid operations, each monoid-certified or refuted.
     analyzeMonoid: function (wf) { return window.PlumblineMonoid.analyze(wf); },
-    // Compare two designs by monoid isomorphism of their syntactic monoids.
+    // Compare two designs by a letter-faithful isomorphism of their syntactic monoids.
     compareRedesignMonoid: function (a, b) { return window.PlumblineMonoid.redesign(a, b); },
 
     /* ---- raw namespaces (escape hatch; prefer the helpers below) -------- */
@@ -63,9 +63,16 @@ window.PlumblineEngine = (function () {
     validate: function (wf) { return _core().validate(wf); },
 
     /* ---- analysis: analysers propose, Lemma disposes ------------------- */
-    // Run all five model-only tools; every finding carries a certificate or a
+    // Run the model-only tools; every finding carries a certificate or a
     // counterexample from the Lemma kernel. Returns Finding[].
-    analyze: function (wf) { return _core().analyse(wf, _lemma().check); },
+    // opts: { groupings: [{name, blockOf}], cap }.
+    analyze: function (wf, opts) { return _core().analyse(wf, _lemma().check, opts); },
+    // The findings with a price on each certified change, measured on the changed
+    // machine. This is the ONLY source of the savings cards and the report.
+    // opts adds { time }. Returns { base, items }.
+    improvements: function (wf, model, opts) {
+      return _cost().priceFindings(wf, model, engine.analyze(wf, opts), opts && opts.time);
+    },
     // Compare two designs for behavioural equivalence (incl. decision points).
     compareRedesign: function (a, b) {
       return _core().analyseRedesign(a, b, _lemma().check);
@@ -91,15 +98,19 @@ window.PlumblineEngine = (function () {
     run: function (workflowJson, costJson) {
       var out = { workflow: null, issues: [], findings: [], cost: null, provenance: {} };
       var parsed = _io().parseWorkflow(workflowJson);
-      out.workflow = parsed.workflow || parsed;      // tolerate either shape
-      if (parsed.issues) out.issues = parsed.issues;
-      if (!out.workflow) return out;
+      if (!parsed.ok) {
+        out.issues = parsed.errors.map(function (m) { return { level: "error", msg: m }; });
+        return out;
+      }
+      out.workflow = parsed.value;
+      out.issues = engine.validate(out.workflow);
       try { out.findings = engine.analyze(out.workflow); }
       catch (e) { out.issues.push({ level: "error", msg: "analysis failed: " + e.message }); }
       if (costJson != null) {
         try {
           var model = _io().parseCostModel(costJson);
-          out.cost = engine.expectedCost(out.workflow, model.model || model);
+          if (!model.ok) throw new Error(model.errors.join("; "));
+          out.cost = engine.expectedCost(out.workflow, model.value);
         } catch (e) {
           out.issues.push({ level: "warn", msg: "cost skipped: " + e.message });
         }
