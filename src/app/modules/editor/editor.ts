@@ -230,6 +230,11 @@ function pushStudioToEditor() {
     latestEditorSignature = sig;
     latestEditorImportedSignature = sig;
     d.editorData = dom_1.clone(data);
+    if (ws_1.realignEventNames(d, data)) {
+        ws_1.setSel(null);
+        ws_1.resetTools(d);
+        HOOKS.renderAll();
+    }
     try {
         const frame = document.getElementById("workflowEditorFrame");
         if (frame && frame.contentWindow)
@@ -362,7 +367,6 @@ exports["default"] = {
       setTimeout(recentre, 50);
     }
 
-    this.offPush = ws_1.onPushToEditor(function () { schedulePushStudioToEditor(); });
     this.offTabs = ws_1.onChange(function () { renderEditorTabs(); });
     renderEditorTabs();
     offChange = ws_1.onChange(renderEditorTabs);
@@ -378,10 +382,8 @@ exports["default"] = {
      * the header. */
     try { requestEditorSync({ silent: true }); } catch (e) {}
 
-    if (this.offPush) { this.offPush(); this.offPush = null; }
     if (this.offTabs) { this.offTabs(); this.offTabs = null; }
     if (offChange) { offChange(); offChange = null; }
-    if (studioPushTimer) { clearTimeout(studioPushTimer); studioPushTimer = null; }
 
     var el = page();
     if (el) el.classList.remove("active");
@@ -401,6 +403,17 @@ exports["default"] = {
 exports.init = function (ctx) {
   CTX = ctx;
   setupEditorSync();
+
+  /* Also from BOOT: changes made in Analysis are sent while the Editor screen
+     is not mounted. Registering this in mount() lost every one of them.
+     Another user's workflow, opened from Maintenance, is not sent to the
+     hidden Editor: it must not replace the user's own process there. */
+  ws_1.onPushToEditor(function () {
+    var d = ws_1.getActive() >= 0 ? ws_1.D() : null, el = page();
+    var hidden = !(el && el.classList.contains("active"));
+    if (hidden && d && (d.adminWorkflowAccess || d.adminWorkflowEdit || d.adminWorkflowView)) return;
+    schedulePushStudioToEditor();
+  });
 
   /* The editor document is separate and cannot reach the module registry, so
      its Save and Explorer buttons post messages. Flush first: the user's

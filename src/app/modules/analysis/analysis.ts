@@ -10,8 +10,9 @@
  * main.ts:4-7 lines below - they are NOT re-declared here.
  * PHASE2: the io_1 and lemma_1 requires go away when the engine moves behind
  *         /api/engine/*.
- * PHASE4: computeTool() and the six tool branches are engine IP that must move
- *         to the server; the graph helpers they use already live in workspace.
+ * PHASE4: computeTool() no longer holds any rules or prices. It shows what
+ *         PlumblineEngine.improvements() returns, so only that call has to
+ *         move to the server.
  * Both are marked in place.
  *
  * VISIBILITY: toggles the "active" CLASS on #studioPage. studio.css:180-181
@@ -125,127 +126,84 @@ function addChip(spec, x, y) {
     ws_1.commit();
 }
 
-/* main.ts:368-494 */  /* PHASE4: engine IP -> server/src/engine/suggest.js */
+/* ---------- per-tool suggestions: a view of the engine's findings ----------
+ * Nothing is analysed or priced here. window.PlumblineEngine.improvements()
+ * proposes, checks and prices; this code turns its answer into cards and marks
+ * on the drawing. The report below the cards is built from the same call. */
+const TOOL_OF = { zoom_out: 0, spot_duplicates: 1, run_in_parallel: 4, find_loops: 5 };
+const NO_CLAIM = {
+    0: ["No stage picture found", "No grouping of these steps keeps the behaviour exactly, so none is offered."],
+    1: ["No duplicates or dead branches", "Every step can be reached, and no two steps behave alike."],
+    2: ["Needs an event log", "Comparing the plan with reality needs a record of what really happened. Plumbline cannot read one yet, so it makes no claim."],
+    3: ["Needs a second design", "Whether a decision can move earlier is settled by comparing this workflow with a proposed redesign. There is no redesign to compare yet, so no claim is made."],
+    4: ["No overlap can be shown", "Two steps may overlap when one directly follows the other and the later one's declared dependencies leave the earlier one out. Declare dependencies in the Workflow Editor to have this checked."],
+    5: ["No loops", "All work moves forward."]
+};
+function engineOptions(d) {
+    const opts = { time: d.time };
+    if (d.wf.states.length && d.wf.states.every(s => String(d.stage[s.id] || "").trim()))
+        opts.groupings = [{ name: "your categories", blockOf: Object.fromEntries(d.wf.states.map(s => [s.id, String(d.stage[s.id]).trim()])) }];
+    return opts;
+}
+function engineKey(d) { return JSON.stringify([d.wf, d.cost, d.time, d.branch, d.stage]); }
+let engineMemo = { key: "", items: [] };
+function engineItems(d) {
+    const key = engineKey(d);
+    if (engineMemo.key !== key) {
+        let items = [];
+        const r = (0, io_1.parseWorkflow)(ws_1.normalise(d.wf));
+        if (r.ok)
+            items = window.PlumblineEngine.improvements(r.value, { stepCost: d.cost, branchProb: d.branch }, engineOptions(d)).items;
+        engineMemo = { key, items, errors: r.ok ? [] : r.errors };
+    }
+    return engineMemo;
+}
+function overlayFor(f) {
+    const a = f.act;
+    if (f.provenance !== "certified" || !a)
+        return () => { };
+    if (a.kind === "stages")
+        return (o, d) => {
+            const dep = ws_1.depthMap(ws_1.normalise(d.wf)), at = (b) => Math.min(...b.map(q => { var _a; return (_a = dep[q]) !== null && _a !== void 0 ? _a : 999; }));
+            a.blocks.slice().sort((x, y) => at(x) - at(y)).forEach((b, k) => b.forEach(id => { o.stageTag[id] = { label: "Stage " + (k + 1), color: ANALYSIS_STAGE_COLORS[k % ANALYSIS_STAGE_COLORS.length] }; }));
+        };
+    if (a.kind === "merge")
+        return (o) => { (a.drop || []).forEach(id => { o.flag[id] = { dim: true, badge: "merge → " + a.keep }; }); };
+    if (a.kind === "delete")
+        return (o) => { o.flag[a.state] = { dim: true, badge: "unreachable — delete" }; };
+    if (a.kind === "overlap")
+        return (o, d) => { const p = d.pos[a.first]; if (p)
+            d.pos[a.second] = { x: p.x, y: p.y + 64 }; o.bands.push({ label: "parallel", ids: [a.first, a.second] }); };
+    if (a.kind === "cap")
+        return (o) => { a.edges.forEach(e => { o.edge[e.from + "|" + e.on + "|" + e.to] = "cap ≤ " + a.cap; }); a.scc.forEach(id => { o.flag[id] = { ...(o.flag[id] || {}), color: "#C8842A" }; }); };
+    return () => { };
+}
 function computeTool(d, i) {
-    var _a, _b, _c, _d, _e;
-    var _f;
-    if (d.toolIds[i].length)
-        return; // cached
-    const w = ws_1.normalise(d.wf);
-    const made = [];
-    const add = (s) => { const id = "t" + i + "_" + made.length; const full = { ...s, id, tool: i }; made.push(full); d.sugs[id] = full; d.toolIds[i].push(id); };
-    if (i === 0) { // zoom out
-        const dep = ws_1.depthMap(w);
-        const bands = {};
-        for (const s of w.states) {
-            const dd = (_a = dep[s.id]) !== null && _a !== void 0 ? _a : 0;
-            (bands[dd] || (bands[dd] = [])).push(s.id);
-        }
-        const ids = Object.keys(bands).map(Number).sort((a, b) => a - b);
-        add({ title: "Label " + ids.length + " big-picture stages", found: "The " + w.states.length + " statuses roll up cleanly into " + ids.length + " stages by depth from the start. Instead of drawing extra grouping boxes, each tile is labeled and outlined by its analysis stage.",
-            time: w.states.length * 2, cost: 0, clarity: true,
-            apply: (o) => { ids.forEach((dd, k) => { const label = "Stage " + (k + 1), color = ANALYSIS_STAGE_COLORS[k % ANALYSIS_STAGE_COLORS.length]; (bands[dd] || []).forEach(id => { o.stageTag[id] = { label, color }; }); }); } });
-    }
-    else if (i === 1) { // spot duplicates + dead
-        const reach = ws_1.reachable(w);
-        const sig = {};
-        for (const s of w.states) {
-            if (s.terminal || s.initial) { }
-            const o = ws_1.outOf(w, s.id).map(t => ws_1.roleOf(w, t.to)).sort().join(",");
-            if (s.role !== "terminal" && !s.initial) {
-                (sig[_f = s.role + "::" + o] || (sig[_f] = [])).push(s.id);
+    const key = engineKey(d);
+    if (d.toolIds[i].length && (d.toolKeys || {})[i] === key)
+        return; // up to date
+    const wasOn = d.toolIds[i].some(id => d.applied.has(id));
+    d.toolIds[i].forEach(id => { d.applied.delete(id); delete d.sugs[id]; });
+    d.toolIds[i] = [];
+    (d.toolKeys || (d.toolKeys = {}))[i] = key;
+    const add = (x) => { const id = "t" + i + "_" + d.toolIds[i].length; d.sugs[id] = { ...x, id, tool: i }; d.toolIds[i].push(id); if (wasOn)
+        d.applied.add(id); };
+    const { items, errors } = engineItems(d);
+    if (errors && errors.length)
+        add({ title: "Not analysed", found: "Fix the drawing first: " + errors.join("; ") + ".", verdict: "needs", time: 0, cost: 0, clarity: true, apply: () => { } });
+    else {
+        for (const f of items)
+            if (TOOL_OF[f.tool] === i) {
+                const why = f.verdict && !f.verdict.ok && f.verdict.counterexample.detail;
+                add({ title: f.title, found: f.detail + (why ? " Reason: " + why + "." : ""), verdict: f.provenance, tradeoff: f.tradeoff, time: f.minutes, cost: f.cost, clarity: !f.cost && !f.minutes && !f.tradeoff, apply: overlayFor(f) });
             }
-        }
-        for (const k in sig) {
-            if (sig[k].length >= 2) {
-                const grp = sig[k];
-                const keep = grp[0];
-                const drop = grp.slice(1);
-                add({ title: drop.length + 1 + " identical steps → keep one", found: grp.join(", ") + " run the identical transitions. Maintain one, retire " + drop.join(", ") + ".",
-                    time: drop.reduce((a, x) => a + (d.time[x] || 0), 0) / 2, cost: drop.reduce((a, x) => a + (d.cost[x] || 0), 0),
-                    apply: (o) => { drop.forEach(x => o.flag[x] = { dim: true, badge: "merge → " + keep }); } });
-            }
-        }
-        for (const s of w.states) {
-            if (!reach.has(s.id))
-                add({ title: "Dead branch: " + s.id, found: s.id + " cannot be reached from the start — it is dead and can be deleted.",
-                    time: 0, cost: d.cost[s.id] || 0, apply: (o) => { o.flag[s.id] = { dim: true, badge: "unreachable — delete" }; } });
-        }
-        if (!made.length)
-            add({ title: "No duplicates or dead branches", found: "Every step is reachable and behaviourally distinct — a clean result.", time: 0, cost: 0, clarity: true, apply: () => { } });
+        if (!d.toolIds[i].length)
+            add({ title: NO_CLAIM[i][0], found: NO_CLAIM[i][1], verdict: i === 2 || i === 3 || i === 4 ? "needs" : "clean", time: 0, cost: 0, clarity: true, apply: () => { } });
     }
-    else if (i === 2) { // plan vs reality
-        add({ title: "No event log recorded", found: "Plan vs. reality compares the documented process against what the executed records actually show. No event log exists yet, so there is nothing to compare against — this is a stated gap, not a clean result.",
-            time: 0, cost: 0, clarity: true, apply: () => { } });
-    }
-    else if (i === 3) { // move the decision
-        const decs = w.states.filter(s => s.role === "decision");
-        const dep = ws_1.depthMap(w);
-        if (decs.length) {
-            const late = decs.slice().sort((a, b) => { var _a, _b; return ((_a = dep[b.id]) !== null && _a !== void 0 ? _a : 0) - ((_b = dep[a.id]) !== null && _b !== void 0 ? _b : 0); })[0];
-            const upstream = w.states.filter(s => { var _a, _b; return ((_a = dep[s.id]) !== null && _a !== void 0 ? _a : 0) < ((_b = dep[late.id]) !== null && _b !== void 0 ? _b : 0) && s.role !== "terminal"; });
-            const saveC = Math.round(upstream.reduce((a, s) => a + (d.cost[s.id] || 0), 0) * 0.15);
-            const saveT = Math.round(upstream.reduce((a, s) => a + (d.time[s.id] || 0), 0) * 0.15);
-            add({ title: "Decide earlier at “" + late.label + "”", found: "The go/no-go at “" + late.label + "” can move ahead of the costly work upstream, scrapping cheap instead of finished.",
-                time: saveT, cost: saveC,
-                apply: (o, dd) => { const p = dd.pos[late.id]; if (p) {
-                    dd.pos[late.id] = { x: Math.max(ws_1.PAD, p.x - ws_1.COLW), y: p.y };
-                } o.flag[late.id] = { color: "#5B4B8A", badge: "moved earlier" }; } });
-        }
-        else
-            add({ title: "No relocatable decision", found: "This workflow has no decision gate to move.", time: 0, cost: 0, clarity: true, apply: () => { } });
-    }
-    else if (i === 4) { // run in parallel
-        const indeg = {};
-        const outd = {};
-        for (const t of w.transitions) {
-            outd[t.from] = ((_b = outd[t.from]) !== null && _b !== void 0 ? _b : 0) + 1;
-            indeg[t.to] = ((_c = indeg[t.to]) !== null && _c !== void 0 ? _c : 0) + 1;
-        }
-        const chain = [];
-        for (const s of w.states) {
-            if ((s.role === "step" || s.role === "quality") && ((_d = indeg[s.id]) !== null && _d !== void 0 ? _d : 0) <= 1 && ((_e = outd[s.id]) !== null && _e !== void 0 ? _e : 0) <= 1) {
-                chain.push(s.id);
-            }
-        }
-        // pick the two consecutive ones if any
-        let pair = null;
-        for (const t of w.transitions) {
-            if (chain.includes(t.from) && chain.includes(t.to)) {
-                pair = [t.from, t.to];
-                break;
-            }
-        }
-        if (pair) {
-            const grp = pair;
-            const tt = grp.map(x => d.time[x] || 0);
-            const save = tt.reduce((a, b) => a + b, 0) - Math.max(...tt);
-            add({ title: "Run “" + grp.map(x => w.states.find(s => s.id === x).label).join("” ∥ “") + "” in parallel", found: "These steps don’t depend on each other; running them together overlaps their time.",
-                time: save, cost: 0,
-                apply: (o, dd) => { const base = dd.pos[grp[0]]; if (base) {
-                    grp.forEach((x, k) => dd.pos[x] = { x: base.x, y: base.y + k * 64 });
-                } o.bands.push({ label: "parallel", ids: grp }); } });
-        }
-        else
-            add({ title: "No independent steps to overlap", found: "The flow here is a strict sequence — nothing safely overlaps.", time: 0, cost: 0, clarity: true, apply: () => { } });
-    }
-    else if (i === 5) { // find the loops
-        const be = ws_1.backEdges(w);
-        if (be.length) {
-            be.forEach((e) => {
-                const body = ws_1.pathBetween(w, e.to, e.from);
-                const saveC = Math.round(body.reduce((a, x) => a + (d.cost[x] || 0), 0) * 0.15);
-                const saveT = Math.round(body.reduce((a, x) => a + (d.time[x] || 0), 0) * 0.15);
-                add({ title: "Cap the loop “" + e.from + " → " + e.to + "”", found: "Work can cycle through " + body.join(" → ") + " → " + e.to + " with no bound — cap it (e.g. after 2 passes force an exit).",
-                    time: saveT, cost: saveC,
-                    apply: (o) => { o.edge[e.from + "|" + e.on + "|" + e.to] = "cap ≤ 2"; for (const id of body) {
-                        o.flag[id] = { ...(o.flag[id] || {}), color: "#C8842A" };
-                    } } });
-            });
-        }
-        else
-            add({ title: "No unbounded loops", found: "All flow moves forward — no rework cycle to cap.", time: 0, cost: 0, clarity: true, apply: () => { } });
-    }
+}
+function tradeoffText(t) {
+    const share = Math.round(t.completionAfter * 100) + "% of cases finish";
+    return (t.costBefore === null ? dom_1.fmt(t.costAfter) : dom_1.fmt(t.costBefore) + " → " + dom_1.fmt(t.costAfter)) + " per case" + (t.completionAfter > 0.995 ? "; nearly all cases still finish" : ", but only " + share);
 }
 /* ---------- overlay + savings ---------- */
 
@@ -786,7 +744,7 @@ function renderCanvas() {
         root.append(eg);
         const showL = !!badge || !/^event\d+$/.test(t.on) || chosen;
         if (showL) {
-            const txt = badge || t.on;
+            const txt = badge || t.event || t.on;
             const w = Math.max(30, txt.length * 6.2 + 14);
             const g = dom_1.svg("g", { class: "edgelabel" });
             g.append(dom_1.svg("rect", { x: String(lx - w / 2), y: String(ly - 10), width: String(w), height: "20", rx: "10", fill: badge ? "#FBEFD9" : "#ffffff", stroke: chosen ? "#16243B" : (badge ? "#C8842A" : "#e2dcca") }));
@@ -927,7 +885,7 @@ function strategicRows() {
         for (let i = 0; stateCount > 0 && i < 6; i++) {
             computeTool(d, i);
             const ids = (d.toolIds[i] || []).filter(id => !d.overruled.has(id) && d.sugs[id]);
-            const meaningful = ids.filter(id => { const s = d.sugs[id]; return !!s && (s.cost > 0 || s.time > 0 || !s.clarity); });
+            const meaningful = ids.filter(id => d.sugs[id].verdict === "certified" || d.sugs[id].verdict === "refuted");
             meaningful.forEach(id => {
                 const s = d.sugs[id];
                 opportunityCost += s.cost || 0;
@@ -960,7 +918,7 @@ function renderStrategicSidePanel(rows) {
         host.append(dom_1.el("div", { class: "analysisSavingsBox strategicPanelSummary" },
             dom_1.el("div", { class: "analysisSavingsEyebrow" }, "Portfolio lens"),
             dom_1.el("h3", {}, "Across " + rows.length + " open workflow" + (rows.length === 1 ? "" : "s")),
-            dom_1.el("div", { class: "strategicPanelValue" }, dom_1.fmt(totalCost) + " · " + dom_1.fmin(totalTime)),
+            dom_1.el("div", { class: "strategicPanelValue" }, dom_1.fmt(totalCost) + " · " + dom_1.fminSaved(totalTime)),
             dom_1.el("p", { class: "hint" }, "Opportunity estimates are illustrative. Structural findings remain certified in each workflow's analysis.")));
         host.append(dom_1.el("div", { class: "analysisSavingsBox strategicPanelGuide" },
             dom_1.el("div", { class: "analysisSavingsEyebrow" }, "How to use this view"),
@@ -1476,7 +1434,7 @@ function renderSigma() {
     const metrics = dom_1.el("section", { class: "strategicMetrics", "aria-label": "Portfolio totals" });
     [["Open workflows", String(rows.length), rows.reduce((sum, r) => sum + r.stateCount, 0) + " total states"],
         ["Cost opportunity", dom_1.fmt(totalCost), dom_1.fmt(appliedCost) + " applied"],
-        ["Time opportunity", dom_1.fmin(totalTime), dom_1.fmin(appliedTime) + " applied"],
+        ["Time opportunity", dom_1.fminSaved(totalTime), dom_1.fminSaved(appliedTime) + " applied"],
         ["Analysis coverage", averageCoverage + "%", totalFindings + " finding" + (totalFindings === 1 ? "" : "s")]
     ].forEach((m, i) => metrics.append(dom_1.el("article", { class: "strategicMetric metric" + (i + 1) },
         dom_1.el("span", {}, m[0]), dom_1.el("strong", {}, m[1]), dom_1.el("small", {}, m[2]))));
@@ -1518,8 +1476,8 @@ function renderSigma() {
             dom_1.el("span", { class: "strategicRank" }, String(rank + 1)),
             dom_1.el("div", {}, dom_1.el("h4", {}, r.name), dom_1.el("p", {}, r.stateCount + " states · " + r.transitionCount + " transitions · " + r.findings + " findings")));
         const value = dom_1.el("div", { class: "strategicWorkflowValue" },
-            dom_1.el("div", {}, dom_1.el("span", {}, "Opportunity"), dom_1.el("strong", {}, dom_1.fmt(r.opportunityCost) + " · " + dom_1.fmin(r.opportunityTime))),
-            dom_1.el("div", {}, dom_1.el("span", {}, "Applied"), dom_1.el("strong", {}, dom_1.fmt(r.appliedCost) + " · " + dom_1.fmin(r.appliedTime))));
+            dom_1.el("div", {}, dom_1.el("span", {}, "Opportunity"), dom_1.el("strong", {}, dom_1.fmt(r.opportunityCost) + " · " + dom_1.fminSaved(r.opportunityTime))),
+            dom_1.el("div", {}, dom_1.el("span", {}, "Applied"), dom_1.el("strong", {}, dom_1.fmt(r.appliedCost) + " · " + dom_1.fminSaved(r.appliedTime))));
         const progressFill = dom_1.el("i", {});
         progressFill.style.width = r.coverage + "%";
         const coverage = dom_1.el("div", { class: "strategicCoverage" },
@@ -1538,7 +1496,7 @@ function renderSigma() {
         dom_1.el("div", { class: "strategicEyebrow" }, "Portfolio signals"),
         dom_1.el("div", { class: "strategicInsightGrid" },
             dom_1.el("article", {}, dom_1.el("span", {}, "Largest cost opportunity"), dom_1.el("strong", {}, costLeader.name), dom_1.el("small", {}, dom_1.fmt(costLeader.opportunityCost) + " illustrative")),
-            dom_1.el("article", {}, dom_1.el("span", {}, "Largest time opportunity"), dom_1.el("strong", {}, timeLeader.name), dom_1.el("small", {}, dom_1.fmin(timeLeader.opportunityTime) + " illustrative")),
+            dom_1.el("article", {}, dom_1.el("span", {}, "Largest time opportunity"), dom_1.el("strong", {}, timeLeader.name), dom_1.el("small", {}, dom_1.fminSaved(timeLeader.opportunityTime) + " illustrative")),
             dom_1.el("article", {}, dom_1.el("span", {}, "Needs the most analysis"), dom_1.el("strong", {}, coverageLeader.name), dom_1.el("small", {}, coverageLeader.completedTools + " of 6 checks applied"))));
     dashboard.append(insights, dom_1.el("p", { class: "strategicDisclaimer" }, "This view is purely mathematical and does not call AI. Savings are assumption-based estimates; open a workflow to inspect its formally certified or refuted structural findings."));
     box.append(dashboard);
@@ -1565,7 +1523,7 @@ function renderTools() {
     }
     const d = ws_1.D();
     const { c, t } = ws_1.totals(d);
-    box.append(dom_1.el("div", { class: "savebar" }, "Applied savings: ", dom_1.el("b", {}, dom_1.fmt(c)), "  ·  ", dom_1.el("b", {}, dom_1.fmin(t)), dom_1.el("span", { class: "ill" }, " illustrative")));
+    box.append(dom_1.el("div", { class: "savebar" }, "Applied savings: ", dom_1.el("b", {}, dom_1.fmt(c)), "  ·  ", dom_1.el("b", {}, dom_1.fminSaved(t)), dom_1.el("span", { class: "ill" }, " illustrative")));
     const list = [0, 1, 2, 3, 4, 5].filter(i => ws_1.toolActive(d, i));
     if (!list.length) {
         box.append(dom_1.el("p", { class: "hint" }, "Run a tool below, or “Apply all improvements”. Each finding can be overruled."));
@@ -1582,7 +1540,7 @@ function renderTools() {
             const row = dom_1.el("div", { class: "sug" + (overr ? " overr" : "") });
             row.append(dom_1.el("div", { class: "sugtitle" }, s.title));
             row.append(dom_1.el("p", { class: "sugfound" }, s.found));
-            const gain = s.clarity ? "clarity — the map itself" : ((s.cost ? "+ " + dom_1.fmt(s.cost) : "") + (s.cost && s.time ? "  ·  " : "") + (s.time ? dom_1.fmin(s.time) + " saved" : ""));
+            const gain = s.verdict === "refuted" ? "refuted — no saving" : s.verdict === "needs" ? "no claim" : s.tradeoff ? "trade-off, not counted" : s.clarity ? "clarity — the map itself" : ((s.cost ? "+ " + dom_1.fmt(s.cost) : "") + (s.cost && s.time ? "  ·  " : "") + (s.time ? dom_1.fminSaved(s.time) + (s.time > 0 ? " saved" : "") : ""));
             row.append(dom_1.el("div", { class: "suggain" }, gain || "—", dom_1.el("span", { class: "money" }, meta.money)));
             const t2 = dom_1.el("button", { class: "btn tiny " + (overr ? "" : "on") }, overr ? "Overruled — restore" : "Accept ✓ (overrule)");
             t2.addEventListener("click", () => { if (overr)
@@ -1679,7 +1637,7 @@ function transRow(d, i) {
     const t = d.wf.transitions[i];
     const tr = dom_1.el("tr");
     tr.append(dom_1.td(ssel(d, t.from, v => { d.wf.transitions[i].from = v; ws_1.commit(); })));
-    tr.append(dom_1.td(dom_1.inp(t.on, v => { d.wf.transitions[i].on = v; ws_1.commit(); })));
+    tr.append(dom_1.td(dom_1.inp(t.on, v => { ws_1.setEventName(d.wf.transitions[i], v); ws_1.commit(); })));
     tr.append(dom_1.td(ssel(d, t.to, v => { d.wf.transitions[i].to = v; ws_1.commit(); })));
     tr.append(dom_1.td(dom_1.btn("✕", () => { d.wf.transitions.splice(i, 1); ws_1.commit(); }, "btn tiny")));
     return tr;
@@ -1728,7 +1686,7 @@ function stepSavingsRows(d) {
     const rows = [];
     if (!d || !d.wf || !Array.isArray(d.wf.states) || !d.wf.states.length) {
         for (let i = 0; i < 6; i++)
-            rows.push({ index: i, step: i + 1, name: (presets_1.TOOL_META[i] && presets_1.TOOL_META[i].name) || ("Tool " + (i + 1)), cost: 0, time: 0, count: 0, status: "not run", result: "Add workflow steps", applied: false });
+            rows.push({ index: i, step: i + 1, name: (presets_1.TOOL_META[i] && presets_1.TOOL_META[i].name) || ("Tool " + (i + 1)), cost: 0, time: 0, count: 0, status: "not run", certified: 0, refuted: 0, headline: "", why: "", result: "Add workflow steps", applied: false });
         return rows;
     }
     for (let i = 0; i < 6; i++) {
@@ -1739,8 +1697,11 @@ function stepSavingsRows(d) {
         const source = applied.length ? applied : usable;
         const cost = source.reduce((sum, id) => { var _a; return sum + (((_a = d.sugs[id]) === null || _a === void 0 ? void 0 : _a.cost) || 0); }, 0);
         const time = source.reduce((sum, id) => { var _a; return sum + (((_a = d.sugs[id]) === null || _a === void 0 ? void 0 : _a.time) || 0); }, 0);
-        const count = source.filter(id => { const s = d.sugs[id]; return !!s && (s.cost > 0 || s.time > 0 || !s.clarity); }).length;
+        const all = usable.map(id => d.sugs[id]);
+        const certified = all.filter(s => s.verdict === "certified").length, refuted = all.filter(s => s.verdict === "refuted").length;
+        const count = certified + refuted;
         const positive = cost > 0 || time > 0;
+        const trade = source.map(id => d.sugs[id].tradeoff).find(Boolean);
         rows.push({
             index: i,
             step: i + 1,
@@ -1749,7 +1710,10 @@ function stepSavingsRows(d) {
             time,
             count,
             status: applied.length ? "applied" : "available",
-            result: positive ? "Saving found" : (count ? "Finding only" : "Clean check"),
+            certified, refuted, trade,
+            headline: (all.find(s => s.verdict === "certified") || all.find(s => s.verdict === "refuted") || all[0] || { title: "" }).title,
+            why: all.map(s => s.title + ". " + s.found).join("\n\n"),
+            result: count ? [certified ? certified + " certified" : "", refuted ? refuted + " refuted" : ""].filter(Boolean).join(" · ") : (all.some(s => s.verdict === "needs") ? "No claim" : "Clean check"),
             applied: applied.length > 0
         });
     }
@@ -1772,18 +1736,25 @@ function renderAnalysisSavings(d) {
     const rows = stepSavingsRows(d);
     const totalCost = rows.reduce((a, r) => a + r.cost, 0), totalTime = rows.reduce((a, r) => a + r.time, 0);
     const box = dom_1.el("div", { class: "analysisSavingsBox" });
-    box.append(dom_1.el("div", { class: "analysisSavingsTop" }, dom_1.el("div", {}, dom_1.el("div", { class: "analysisSavingsEyebrow" }, "Six-step savings"), dom_1.el("h3", {}, "Savings result by Plumbline step")), dom_1.el("div", { class: "analysisSavingsTotal" }, dom_1.el("b", {}, dom_1.fmt(totalCost)), dom_1.el("span", {}, " · " + dom_1.fmin(totalTime) + " illustrative"))));
+    box.append(dom_1.el("div", { class: "analysisSavingsTop" }, dom_1.el("div", {}, dom_1.el("div", { class: "analysisSavingsEyebrow" }, "Six-step results"), dom_1.el("h3", {}, "Savings per case, from certified changes")), dom_1.el("div", { class: "analysisSavingsTotal" }, dom_1.el("b", {}, dom_1.fmt(totalCost)), dom_1.el("span", {}, " · " + dom_1.fminSaved(totalTime) + " (illustrative)"))));
     const grid = dom_1.el("div", { class: "analysisStepGrid" });
     rows.forEach(r => {
-        const card = dom_1.el("div", { class: "analysisStepCard" + (r.cost || r.time ? " hasSaving" : "") });
+        const card = dom_1.el("div", { class: "analysisStepCard" + (r.cost || r.time ? " hasSaving" : ""), title: r.why });
         card.append(dom_1.el("div", { class: "analysisStepHead" }, dom_1.el("span", {}, "Step " + r.step), dom_1.el("em", {}, r.status)));
         card.append(dom_1.el("strong", {}, r.name));
         card.append(dom_1.el("div", { class: "analysisStepResult" }, r.result));
-        card.append(dom_1.el("div", { class: "analysisStepGain" }, (r.cost ? dom_1.fmt(r.cost) : "$0"), " · ", (r.time ? dom_1.fmin(r.time) : "0 min")));
-        card.append(dom_1.el("div", { class: "analysisStepMeta" }, r.count + " finding" + (r.count === 1 ? "" : "s")));
+        if (r.trade) {
+            card.append(dom_1.el("div", { class: "analysisStepGain" }, "Trade-off, not counted"));
+            card.append(dom_1.el("div", { class: "analysisStepMeta" }, tradeoffText(r.trade)));
+        }
+        else {
+            card.append(dom_1.el("div", { class: "analysisStepGain" }, r.count ? dom_1.fmt(r.cost) + " · " + dom_1.fminSaved(r.time) : "—"));
+            card.append(dom_1.el("div", { class: "analysisStepMeta" }, r.headline));
+        }
         const action = dom_1.el("button", { class: "analysisStepApply" + (r.applied ? " on" : "") }, r.applied ? "Remove from graph" : "Apply to graph");
         action.addEventListener("click", (ev) => { ev.stopPropagation(); runTool(r.index); });
-        card.append(action);
+        if (r.certified || r.applied)
+            card.append(action);
         grid.append(card);
     });
     box.append(grid);
@@ -1840,7 +1811,7 @@ function runAnalysis() {
         return;
     }
     const w = r.value;
-    const report = (0, io_1.runPipeline)(w, { stepCost: d.cost, branchProb: d.branch }, lemma_1.check);
+    const report = (0, io_1.runPipeline)(w, { stepCost: d.cost, branchProb: d.branch }, lemma_1.check, engineOptions(d));
     dom_1.$("results").srcdoc = (0, app_1.appToHtml)((0, app_1.buildView)(w, report));
 }
 /* ---------- database-backed accounts + saved workflows (PlumblineData) ----------
@@ -2024,7 +1995,9 @@ function renderInspector() {
         }
         box.append(dom_1.el("h3", {}, "Transition"));
         box.append(dom_1.el("label", { class: "fld" }, dom_1.el("span", {}, "from"), ssel(d, f, v => { d.wf.transitions[i].from = v; ws_1.commit(); })));
-        box.append(fieldRow("on", d.wf.transitions[i].on, v => { d.wf.transitions[i].on = v; ws_1.commit(); }));
+        box.append(fieldRow("on", d.wf.transitions[i].on, v => { ws_1.setEventName(d.wf.transitions[i], v); ws_1.commit(); }));
+        if (d.wf.transitions[i].event)
+            box.append(dom_1.el("p", { class: "muted" }, "Drawn as: " + d.wf.transitions[i].event));
         box.append(dom_1.el("label", { class: "fld" }, dom_1.el("span", {}, "to"), ssel(d, t2, v => { d.wf.transitions[i].to = v; ws_1.commit(); })));
         box.append(dom_1.btn("Delete", () => { d.wf.transitions.splice(i, 1); ws_1.setSel(null); ws_1.commit(); }, "btn tiny"));
     }

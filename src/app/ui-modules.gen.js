@@ -40,7 +40,7 @@ function buildView(wf, report) {
     return {
         name: wf.name,
         diagram: (0, render_1.irToRenderModel)(wf, lean),
-        findings: report.findings.map((f) => ({ tool: f.tool, title: f.title, detail: f.detail, verdict: f.provenance })),
+        findings: report.findings.map((f) => ({ tool: f.tool, title: f.title, detail: f.detail + (f.verdict && !f.verdict.ok ? " Reason: " + f.verdict.counterexample.detail + "." : ""), verdict: f.provenance })),
         ledger: report.cost,
         validation: report.validation,
     };
@@ -336,7 +336,7 @@ function appToHtml(v) {
     L.push('<div class="summaryStat"><span>Illustrative expected cost</span><strong>' + (v.ledger.converged ? '$' + v.ledger.total : 'diverges') + '</strong></div>');
     L.push('</div>');
     if (certified.length) {
-        L.push('<h2>Changed / recommended</h2><ul class="changeList">');
+        L.push('<h2>Certified changes to consider</h2><ul class="changeList">');
         for (const f of certified)
             L.push('<li><strong>' + esc(f.title) + '</strong><div class="muted">' + esc(f.detail) + '</div></li>');
         L.push('</ul>');
@@ -522,9 +522,9 @@ exports.PRESET_ORDER = ["aml", "data", "carf", "fmv", "change"];
 exports.TOOL_META = [
     { name: "Zoom out", what: "Bundle fine-grained statuses into a few honest stages — only where work can't secretly skip ahead.", money: "Report cost and cycle time in a few clean buckets instead of dozens of line items." },
     { name: "Spot duplicates", what: "Find steps that differ on paper but behave identically, and branches nothing can reach. Merge the first; delete the second.", money: "Every redundant status costs training, procedure, validation and audit scope. Removing true duplicates is near-free savings." },
-    { name: "Plan vs. reality", what: "Line the documented process up against what the logs actually show — out-of-order steps, unplanned holds, skipped checks.", money: "Those drifts are quiet leakage — extra handling, holds, rework — now named and countable." },
-    { name: "Move the decision", what: "Check whether the go/no-go can happen earlier without changing the outcomes.", money: "Deciding earlier scraps something cheap instead of something finished — the saving is the work you no longer pour in." },
-    { name: "Run in parallel", what: "Pick out independent steps that can run at the same time instead of one after another.", money: "Overlapping independent work shortens the clock and frees cash tied up in half-finished work." },
+    { name: "Plan vs. reality", what: "Line the documented process up against what the logs actually show — out-of-order steps, unplanned holds, skipped checks. Needs an event log, which Plumbline cannot read yet.", money: "Those drifts are quiet leakage — extra handling, holds, rework — now named and countable." },
+    { name: "Move the decision", what: "Check whether the go/no-go can happen earlier without changing the outcomes. Needs a proposed redesign to compare.", money: "Deciding earlier scraps something cheap instead of something finished — the saving is the work you no longer pour in." },
+    { name: "Run in parallel", what: "Find a step that need not wait for the one before it, going by the dependencies you declared.", money: "Overlapping independent work shortens the clock and frees cash tied up in half-finished work." },
     { name: "Find the loops", what: "Separate one-way progress from rework loops, and cap any loop with no exit.", money: "Rework is usually the biggest hidden cost — this points at the loop to measure, attack, and cap." },
 ];
 
