@@ -494,9 +494,7 @@ function editorTypeDef(data, type) { const key = editorVisualKey(type); const bu
     return built[key]; const custom = (Array.isArray(data === null || data === void 0 ? void 0 : data.custom_state_types) ? data.custom_state_types : []).find((x) => editorVisualKey(x.type_key || x.key || x.name || x.label) === key); return { fill: (custom === null || custom === void 0 ? void 0 : custom.fill_color) || (custom === null || custom === void 0 ? void 0 : custom.fillColor) || "#eef2ff", stroke: (custom === null || custom === void 0 ? void 0 : custom.stroke_color) || (custom === null || custom === void 0 ? void 0 : custom.strokeColor) || "#4f46e5" }; }
 function editorWorkflowIdMap(data) { const seen = new Set(); const out = new Map(); (Array.isArray(data === null || data === void 0 ? void 0 : data.states) ? data.states : []).forEach((state, index) => { let id = editorKey(state.state_key, "S" + (index + 1)); const base = id; let n = 2; while (seen.has(id))
     id = base + "_" + (n++); seen.add(id); out.set(String(state.state_key || id), id); }); return out; }
-function editorDocTransitionKey(data, transition, index, idFor) { const from = idFor.get(String(transition.from_state_key || "")) || editorKey(transition.from_state_key, "from"); const to = idFor.get(String(transition.to_state_key || "")) || editorKey(transition.to_state_key, "to"); const used = new Set(); (Array.isArray(data === null || data === void 0 ? void 0 : data.transitions) ? data.transitions : []).slice(0, index).forEach((t, i) => { if (String(t.from_state_key || "") === String(transition.from_state_key || ""))
-    used.add(editorKey(t.event_name || t.transition_key, "event" + (i + 1))); }); let on = editorKey(transition.event_name || transition.transition_key, "event" + (index + 1)); const base = on; let n = 2; while (used.has(on))
-    on = base + "_" + (n++); return from + "|" + on + "|" + to; }
+function editorDocTransitionKey(data, transition, index, idFor, names) { const from = idFor.get(String(transition.from_state_key || "")) || editorKey(transition.from_state_key, "from"); const to = idFor.get(String(transition.to_state_key || "")) || editorKey(transition.to_state_key, "to"); return from + "|" + (names || editorEventNames(data))[index].on + "|" + to; }
 function editorBuildBuckets(data) { const stages = [...(Array.isArray(data === null || data === void 0 ? void 0 : data.stages) ? data.stages : [])].sort((a, b) => editorNum(a.stage_order) - editorNum(b.stage_order)); const byStage = new Map(); stages.forEach((stage) => byStage.set(String(stage.stage_key || ""), [])); (Array.isArray(data === null || data === void 0 ? void 0 : data.states) ? data.states : []).forEach((state) => { const k = String(state.stage_key || ""); if (!byStage.has(k))
     byStage.set(k, []); byStage.get(k).push(state); }); byStage.forEach(list => list.sort((a, b) => (editorNum(a.sort_order) || 100) - (editorNum(b.sort_order) || 100))); return { stageOrder: stages, byStage }; }
 function editorCanvasLayout(data) { const { stageOrder, byStage } = editorBuildBuckets(data); const nodeWidth = EDITOR_NODE_W, nodeHeight = EDITOR_NODE_H, rowGap = 50, categoryGap = 110, localColumnGap = 34, singleColumnStagger = 18, left = 58, top = 118; const positions = new Map(), stagePositions = new Map(); let cursorX = left, maxX = 0, maxY = 0; const yOffsets = [0, 84, 34, 112, 58]; stageOrder.forEach((stage, col) => { const nodes = byStage.get(String(stage.stage_key || "")) || []; const dense = nodes.length > 5, localCols = dense ? 2 : 1; const localWidth = localCols * nodeWidth + (localCols - 1) * localColumnGap; const baseX = Number.isFinite(Number(stage.manual_x)) ? Number(stage.manual_x) + 18 : cursorX; const baseY = Number.isFinite(Number(stage.manual_y)) ? Number(stage.manual_y) + 62 : top + yOffsets[col % yOffsets.length]; nodes.forEach((state, index) => { const localCol = localCols === 2 ? index % 2 : 0, localRow = Math.floor(index / localCols); const staggerX = localCols === 1 ? (localRow % 2) * singleColumnStagger : 0; const staggerY = localCols === 2 && localCol ? 24 : 0; const autoX = baseX + localCol * (nodeWidth + localColumnGap) + staggerX; const autoY = baseY + localRow * (nodeHeight + rowGap) + staggerY; const x = Number.isFinite(Number(state.manual_x)) ? Number(state.manual_x) : autoX; const y = Number.isFinite(Number(state.manual_y)) ? Number(state.manual_y) : autoY; positions.set(String(state.state_key || ""), { x, y, w: nodeWidth, h: nodeHeight, stage, row: index, col }); maxX = Math.max(maxX, x + nodeWidth); maxY = Math.max(maxY, y + nodeHeight); }); const ps = nodes.map((state) => positions.get(String(state.state_key || ""))).filter(Boolean); let panel; if (ps.length) {
@@ -850,7 +848,7 @@ function renderCanvas() {
         root.append(eg);
         const showL = !!badge || !/^event\d+$/.test(t.on) || chosen;
         if (showL) {
-            const txt = badge || t.on;
+            const txt = badge || t.event || t.on;
             const w = Math.max(30, txt.length * 6.2 + 14);
             const g = svg("g", { class: "edgelabel" });
             g.append(svg("rect", { x: String(lx - w / 2), y: String(ly - 10), width: String(w), height: "20", rx: "10", fill: badge ? "#FBEFD9" : "#ffffff", stroke: chosen ? "#16243B" : (badge ? "#C8842A" : "#e2dcca") }));
@@ -1184,7 +1182,7 @@ function transRow(d, i) {
     const t = d.wf.transitions[i];
     const tr = el("tr");
     tr.append(td(ssel(d, t.from, v => { d.wf.transitions[i].from = v; commit(); })));
-    tr.append(td(inp(t.on, v => { d.wf.transitions[i].on = v; commit(); })));
+    tr.append(td(inp(t.on, v => { setEventName(d.wf.transitions[i], v); commit(); })));
     tr.append(td(ssel(d, t.to, v => { d.wf.transitions[i].to = v; commit(); })));
     tr.append(td(btn("✕", () => { d.wf.transitions.splice(i, 1); commit(); }, "btn tiny")));
     return tr;
@@ -1295,6 +1293,32 @@ function ingest(raw, src) {
 function editorNum(v) { const n = Number(v); return Number.isFinite(n) ? n : 0; }
 function editorMid(min, max) { const a = editorNum(min); const b = (max === undefined || max === null || max === "") ? a : editorNum(max); return (a + b) / 2; }
 function editorKey(v, fallback) { const raw = String(v !== null && v !== void 0 ? v : "").trim() || fallback; return raw.replace(/\s+/g, "_").replace(/[^A-Za-z0-9_.:-]/g, "_"); }
+// The event name of every arrow in the machine, in drawing order. The one place where
+// events are named: the translation, the canvas and the sync back to the editor all use it.
+//  - Arrows with one event name keep it, except a repeat leaving the same box, which gets
+//    a number. The numbered name occurs nowhere else in the drawing.
+//  - Two different names never become one, even if they differ only in symbols the engine drops.
+//  - `event` is the name as drawn, given only where the machine's name differs from it.
+function editorEventNames(data) {
+    const list = Array.isArray(data === null || data === void 0 ? void 0 : data.transitions) ? data.transitions : [];
+    const drawn = list.map((t, i) => { const raw = String(t.event_name || t.transition_key || "").trim(); return { raw, id: raw ? raw.replace(/\s+/g, "_") : "\n" + i, key: editorKey(raw, "event" + (i + 1)) }; });
+    const taken = new Set(drawn.map((x) => x.key));
+    const fresh = (base) => { let n = 2; while (taken.has(base + "_" + n))
+        n++; const name = base + "_" + n; taken.add(name); return name; };
+    const nameOf = new Map(), owner = new Map();
+    // A name the engine can use unchanged has first claim on it.
+    [...drawn.filter((x) => x.id === x.key), ...drawn].forEach((x) => { if (nameOf.has(x.id))
+        return; const on = owner.has(x.key) ? fresh(x.key) : x.key; owner.set(on, x.id); nameOf.set(x.id, on); });
+    const used = new Set();
+    return drawn.map((x, i) => {
+        const box = String(list[i].from_state_key || "") + "\n";
+        let on = nameOf.get(x.id);
+        if (used.has(box + on))
+            on = fresh(on);
+        used.add(box + on);
+        return x.raw && on !== x.id ? { on, event: x.raw } : { on };
+    });
+}
 function editorRole(type) {
     const t = String(type || "").toUpperCase();
     if (t.includes("FINAL") || t.includes("END") || t.includes("DONE"))
@@ -1359,21 +1383,14 @@ function editorDataToUnified(data) {
             st.reject = true;
         return st;
     });
-    const usedByFrom = new Set();
+    const eventNames = editorEventNames(data);
     const wfTransitions = [];
     transitionsIn.forEach((transition, index) => {
         const from = idFor.get(String(transition.from_state_key || ""));
         const to = idFor.get(String(transition.to_state_key || ""));
         if (!from || !to)
             return;
-        let on = editorKey(transition.event_name || transition.transition_key, "event" + (index + 1));
-        const base = on;
-        let n = 2;
-        while (usedByFrom.has(from + "::" + on)) {
-            on = base + "_" + (n++);
-        }
-        usedByFrom.add(from + "::" + on);
-        wfTransitions.push({ from, on, to });
+        wfTransitions.push({ from, to, ...eventNames[index] });
     });
     const alphabet = Array.from(new Set(wfTransitions.map(t => t.on))).sort();
     const accepts = wfStates.filter((s) => s.accept).map((s) => s.id);
@@ -1672,7 +1689,8 @@ function studioDocToEditorData(d) {
     const wfTrans = Array.isArray(d.wf && d.wf.transitions) ? d.wf.transitions : [];
     const wanted = new Set(wfTrans.map(t => t.from + "|" + t.on + "|" + t.to));
     const allTr = data.transitions || [];
-    const trKeys = allTr.map((tr, index) => editorDocTransitionKey(data, tr, index, idFor));
+    const eventNames = editorEventNames(data);
+    const trKeys = allTr.map((tr, index) => editorDocTransitionKey(data, tr, index, idFor, eventNames));
     const present = new Set();
     data.transitions = allTr.filter((tr, index) => {
         if (removedKeys.has(String(tr.from_state_key || "")) || removedKeys.has(String(tr.to_state_key || "")))
@@ -1699,7 +1717,7 @@ function studioDocToEditorData(d) {
         data.transitions.push({
             process_key: data.process && data.process.process_key,
             transition_key: tk,
-            event_name: String(t.on || "go"),
+            event_name: String(t.event || t.on || "go"),
             from_state_key: fromKey,
             to_state_key: toKey,
             sort_order: 100
@@ -1708,6 +1726,27 @@ function studioDocToEditorData(d) {
     });
     return data;
 }
+// Removing an arrow can free a name (reviewed_2 becomes reviewed). Give the open machine the
+// names its saved drawing now yields, so that the two keep matching arrow for arrow.
+function realignEventNames(d, data) {
+    const idFor = editorWorkflowIdMap(data), names = editorEventNames(data), free = new Set(names.keys()), moved = [];
+    const plain = (v) => String(v || "").trim().replace(/\s+/g, "_");
+    d.wf.transitions.forEach((t) => {
+        const i = [...free].find((k) => { const x = data.transitions[k]; return idFor.get(String(x.from_state_key || "")) === t.from && idFor.get(String(x.to_state_key || "")) === t.to && plain(x.event_name || x.transition_key) === plain(t.event || t.on); });
+        if (i === undefined)
+            return;
+        free.delete(i);
+        if (names[i].on !== t.on)
+            moved.push([t, names[i], d.branch[t.from + "::" + t.on]]);
+    });
+    moved.forEach(([t]) => { delete d.branch[t.from + "::" + t.on]; });
+    moved.forEach(([t, name, p]) => { delete t.event; Object.assign(t, name); if (p !== undefined)
+        d.branch[t.from + "::" + t.on] = p; });
+    if (moved.length)
+        d.wf = normalise(d.wf);
+    return moved.length;
+}
+function setEventName(t, v) { t.on = v; delete t.event; }
 function pushStudioToEditor() {
     if (active < 0 || !docs[active])
         return;
@@ -1730,6 +1769,11 @@ function pushStudioToEditor() {
     latestEditorSignature = sig;
     latestEditorImportedSignature = sig;
     d.editorData = clone(data);
+    if (realignEventNames(d, data)) {
+        sel = null;
+        resetTools(d);
+        full();
+    }
     try {
         const frame = document.getElementById("workflowEditorFrame");
         if (frame && frame.contentWindow)
@@ -2233,7 +2277,9 @@ function renderInspector() {
         }
         box.append(el("h3", {}, "Transition"));
         box.append(el("label", { class: "fld" }, el("span", {}, "from"), ssel(d, f, v => { d.wf.transitions[i].from = v; commit(); })));
-        box.append(fieldRow("on", d.wf.transitions[i].on, v => { d.wf.transitions[i].on = v; commit(); }));
+        box.append(fieldRow("on", d.wf.transitions[i].on, v => { setEventName(d.wf.transitions[i], v); commit(); }));
+        if (d.wf.transitions[i].event)
+            box.append(el("p", { class: "muted" }, "Drawn as: " + d.wf.transitions[i].event));
         box.append(el("label", { class: "fld" }, el("span", {}, "to"), ssel(d, t2, v => { d.wf.transitions[i].to = v; commit(); })));
         box.append(btn("Delete", () => { d.wf.transitions.splice(i, 1); sel = null; commit(); }, "btn tiny"));
     }

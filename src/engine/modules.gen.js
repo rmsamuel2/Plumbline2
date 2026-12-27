@@ -154,6 +154,9 @@ function parseWorkflow(json) {
                 const g = tr["guard"];
                 if ((0, schema_1.isStr)(g))
                     t.guard = g;
+                const ev = tr["event"]; // the name as drawn, where `on` had to differ from it
+                if ((0, schema_1.isStr)(ev) && ev !== on)
+                    t.event = ev;
                 transitions.push(t);
             }
         });
@@ -259,6 +262,10 @@ function validate(wf) {
         if (seen.has(key))
             issues.push(err("nondeterministic transition: " + key));
         seen.add(key);
+    }
+    for (const t of wf.transitions) {
+        if (t.event)
+            issues.push(warn("event renamed: " + t.on + " is the arrow drawn as \"" + t.event + "\" from " + t.from + " to " + t.to));
     }
     // 3. reachability from the initial state (BFS)
     const adj = new Map();

@@ -31,7 +31,7 @@ window.PlumblineEngine = (function () {
 
   var engine = {
     /* ---- version / trust metadata -------------------------------------- */
-    get version()      { return "plumbline-engine@2.1.0"; },
+    get version()      { return "plumbline-engine@2.1.1"; },
     get lemmaVersion() { return _lemma().VERSION; },
 
     /* ---- true monoid math (window.PlumblineMonoid; lazy so load order is

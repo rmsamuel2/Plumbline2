@@ -1,7 +1,7 @@
 // node --test tests/      (no packages needed)
 "use strict";
 const test = require("node:test"), assert = require("node:assert/strict");
-const { E, M, core, workflows, convert } = require("./load.js");
+const { E, M, core, workflows, convert, eventNames, ui } = require("./load.js");
 
 /* ---- independent oracles: plain definitions, sharing no code with the engine ---- */
 const sig = (w, q) => { const s = w.states.find((x) => x.id === q); return s.accept ? "A" : s.reject ? "R" : "N"; };
@@ -161,6 +161,56 @@ test("editor dependencies reach the engine", () => {
   const d = JSON.parse(JSON.stringify(vendor.raw)), s = d.states[2]; s.depends_on = [d.states[0].state_key];
   assert.equal(Object.keys(convert(d).workflow.meta.dependsOn).length, 1);
   assert.equal(E.parseWorkflow(convert(d).workflow).ok, true);
+});
+
+/* ---- event names ---- */
+const drawing = (arrows) => ({ process: { process_key: "p", name: "p" }, stages: [],
+  states: [...new Set(arrows.flatMap(([f, , t]) => [f, t]))].map((k, i) => ({ state_key: k, name: k, state_type: i ? "NORMAL" : "START" })),
+  transitions: arrows.map(([f, e, t], i) => ({ transition_key: "T" + i, from_state_key: f, event_name: e, to_state_key: t, guard_condition: "g" + i })) });
+const spaced = (v) => v.trim().replace(/\s+/g, "_");
+
+test("a repeated event gets a name used nowhere else, and keeps the drawn one", () => {
+  const r = convert(drawing([["A", "x", "B"], ["A", "x", "C"], ["C", "x_2", "B"], ["B", "x", "A"]])).workflow.transitions;
+  assert.deepEqual(r.map((t) => [t.on, t.event]), [["x", undefined], ["x_3", "x"], ["x_2", undefined], ["x", undefined]]);
+  // Later in the drawing makes no difference; names that differ only in dropped symbols stay apart.
+  const s = convert(drawing([["A", "go?", "B"], ["B", "go!", "C"], ["C", "go_", "A"]])).workflow.transitions;
+  assert.equal(new Set(s.map((t) => t.on)).size, 3); assert.equal(s[2].on, "go_"); assert.deepEqual(s.map((t) => t.event), ["go?", "go!", undefined]);
+});
+
+test("event names on random drawings: deterministic, faithful, nothing merged", () => {
+  const N = ["x", "x_2", "x_3", "x 2", "x?", "x!", "", "event2", "T1"];
+  for (let i = 0; i < 3000; i++) {
+    const d = drawing([...Array(1 + rnd(9))].map(() => ["q" + rnd(3), N[rnd(N.length)], "q" + rnd(3)])), tr = convert(d).workflow.transitions;
+    assert.equal(tr.length, d.transitions.length);
+    assert.equal(new Set(tr.map((t) => t.from + " " + t.on)).size, tr.length);
+    tr.forEach((t, k) => { const a = d.transitions[k], raw = a.event_name || a.transition_key;
+      assert.equal(spaced(t.event || t.on), spaced(raw)); assert.deepEqual([t.from, t.to], [a.from_state_key, a.to_state_key]);
+      tr.forEach((o, m) => { if (o.on === t.on) assert.equal(spaced(d.transitions[m].event_name || d.transitions[m].transition_key), spaced(raw)); }); });
+    const p = E.parseWorkflow(convert(d).workflow); if (p.ok) assert.deepEqual(p.value.transitions.map((t) => t.event), tr.map((t) => t.event));
+  }
+});
+
+test("the drawn name appears in the validation list; the examples need no renaming", () => {
+  const w = E.parseWorkflow(convert(drawing([["A", "x", "B"], ["A", "x", "C"]])).workflow).value;
+  assert.ok(E.validate(w).some((i) => i.level === "warn" && i.msg.includes('x_2 is the arrow drawn as "x"')));
+  for (const { raw } of Object.values(workflows)) if (raw) eventNames(raw).forEach((n, i) => assert.deepEqual(n, { on: raw.transitions[i].event_name }));
+});
+
+test("sync back to the editor keeps every repeated arrow and its guard", () => {
+  const cut = (a, b) => ui.slice(ui.indexOf(a), ui.indexOf(b, ui.indexOf(a)));
+  const { back, align } = new Function("PAD", "COLW", "ROWH", "GRID", "const clone = (x) => JSON.parse(JSON.stringify(x));" +
+    cut("function normalise(w)", "function autoLayout(") + cut("function editorNum(v)", "function importEditorData(") + cut("function editorWorkflowIdMap(", "function editorBuildBuckets(") +
+    cut("function studioDocToEditorData(", "function pushStudioToEditor(") + ";return { back: studioDocToEditorData, align: realignEventNames }")(40, 200, 80, 10);
+  const src = drawing([["A", "x", "B"], ["A", "x", "C"], ["A", "x", "D"], ["D", "y", "A"]]), u = convert(src);
+  const d = { wf: u.workflow, editorData: src, cost: {}, time: {}, owner: {}, stage: {}, branch: { ...u.cost.branchProb, "A::x_2": 0.7 } };
+  const seen = (x) => x.transitions.map((t) => [t.event_name, t.to_state_key, t.guard_condition]);
+  assert.deepEqual(seen(back(d)), seen(src));
+  // Delete the first x: the others move up one name, and a second sync loses nothing.
+  d.wf.transitions.shift(); d.editorData = back(d); align(d, d.editorData);
+  assert.deepEqual(seen(d.editorData), seen(src).slice(1));
+  assert.deepEqual(d.wf.transitions.map((t) => [t.on, t.event]), [["x", undefined], ["x_2", "x"], ["y", undefined]]);
+  assert.equal(d.branch["A::x"], 0.7);
+  assert.deepEqual(seen(back(d)), seen(src).slice(1));
 });
 
 test("stage pictures offered on built-in workflows are exact", () => {

@@ -9,8 +9,8 @@ global.document = { getElementById: () => null };
   .forEach((f) => vm.runInThisContext(read(f), { filename: f }));
 
 const ui = read("app/ui-modules.gen.js");
-const convert = vm.runInThisContext("(function(){const PAD=40,COLW=200,ROWH=80,GRID=10;" +
-  ui.slice(ui.indexOf("function editorNum(v)"), ui.indexOf("function importEditorData(")) + ";return editorDataToUnified})()");
+const { editorDataToUnified: convert, editorEventNames: eventNames } = vm.runInThisContext("(function(){const PAD=40,COLW=200,ROWH=80,GRID=10;" +
+  ui.slice(ui.indexOf("function editorNum(v)"), ui.indexOf("function importEditorData(")) + ";return { editorDataToUnified, editorEventNames }})()");
 const ed = read("editor/workflow-editor.html"), i = ed.indexOf("const sampleData = {"), j = ed.indexOf("\n    };", ed.indexOf("const examples = {")) + 7;
 const examples = vm.runInThisContext("(function(){function normalizeTaskCostItem(c){return c};" + ed.slice(i, j) + ";return examples})()");
 const E = global.PlumblineEngine, withAlphabet = (w) => ({ ...w, alphabet: [...new Set(w.transitions.map((t) => t.on))].sort() });
@@ -18,4 +18,4 @@ const workflows = {};
 for (const [k, w] of Object.entries(E.fixtures())) workflows[k] = { wf: withAlphabet(w) };
 for (const [k, w] of Object.entries(global.__PL.load("studio/presets.ts").PRESETS)) workflows[k] = { wf: withAlphabet(w) };
 for (const [k, d] of Object.entries(examples)) { const u = convert(d); workflows[k] = { wf: u.workflow, cost: u.cost, time: u.time.stepMinutes, stage: u.meta.stage, raw: d }; }
-module.exports = { E, M: global.PlumblineMonoid, core: global.__PL.load("packages/core/src/index.ts"), workflows, convert };
+module.exports = { E, M: global.PlumblineMonoid, core: global.__PL.load("packages/core/src/index.ts"), workflows, convert, eventNames, ui };

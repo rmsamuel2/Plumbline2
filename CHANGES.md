@@ -11,6 +11,10 @@ each finding is proposed, checked by the Lemma kernel, then priced on the change
 - **Checker** (lemma-ref 0.2.0, lemma-monoid 1.1.0): no longer accepts groupings where only one step can move, re-checks reachability from the witness, and tells apart redesigns that swap event names.
 - **Server**: `POST /api/llm` needs sign-in, has a per-user hourly limit (`LLM_REQUESTS_PER_HOUR`) and a size limit, and ignores a model named by the caller.
 
+- **Repeated event names** (engine 2.1.1): when two arrows with one event leave a box, the second gets a
+  numbered name that is used nowhere else in the drawing, and the drawn name is kept beside it and listed in the
+  report. The canvas and the sync back to the editor now use the same naming, so a third such arrow is no longer lost.
+
 Tests (no packages to install beyond the server's own): `node --test "tests/*.test.js"`
 
 # Plumbline — Workflow Editor screen changes (2026-07)
