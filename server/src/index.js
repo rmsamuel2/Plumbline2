@@ -149,7 +149,7 @@ async function logActivity(userId, action, meta) {
 
 /* ---- health ---------------------------------------------------------------- */
 app.get("/api/health", async (_req, res, next) => {
-  try { await query("select 1"); res.json({ ok: true, schema: "001-007" }); }
+  try { await query("select 1"); res.json({ ok: true, schema: "001-008" }); }
   catch (e) { next(e); }
 });
 
@@ -781,7 +781,7 @@ app.post("/api/admin/users/:id/active", requireSuperuser, async (req, res, next)
 app.post("/api/admin/users/:id/type", requireSuperuser, async (req, res, next) => {
   try {
     const userType = String((req.body || {}).userType || "").toLowerCase();
-    if (!["user", "analyst", "superuser"].includes(userType))
+    if (!["user", "collaborator", "analyst", "superuser"].includes(userType))
       return res.status(400).json({ error: "Invalid user type" });
     if (req.params.id === req.session.userid && userType !== "superuser")
       return res.status(400).json({ error: "You cannot remove your own superuser access" });
@@ -1131,7 +1131,7 @@ if (require.main === module) {
       process.exitCode = 1;
       return;
     }
-    console.log("Plumbline API (schema 001-007) on :" + PORT);
+    console.log("Plumbline API (schema 001-008) on :" + PORT);
   });
   app.locals.httpServer = httpServer;
 }

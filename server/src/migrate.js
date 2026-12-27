@@ -5,6 +5,7 @@
 //   002_production_schema.sql  = plumbline_supabase_setup.sql (001 + migration 002)
 //   003_security_patch.sql     = plumbline_supabase_patch_003.sql
 //   004-007                    settings, ordering, AI edit + analysis history
+//   008                        collaborator user type
 const fs = require("fs");
 const path = require("path");
 const { pool } = require("./db.js");

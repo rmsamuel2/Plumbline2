@@ -3,7 +3,7 @@
 The backend for two of Plumbline's five layers, over the **production
 database schema** (001 base + migration 002 + security patch 003 + account
 settings migration 004 + workflow ordering migration 005 + AI edit history
-migrations 006-007):
+migrations 006-007 + collaborator user type 008):
 
 - **Data interaction layer** — the `PlumblineData` gateway talks here: auth
   (bcrypt, signed httpOnly session cookie, hashed remember tokens), the atomic
@@ -34,7 +34,7 @@ cd server
 cp .env.example .env      # DATABASE_URL (Supabase URI), SESSION_SECRET, ANTHROPIC_API_KEY
 npm install
 npm run migrate           # applies migrations/*.sql in order — idempotent, safe to re-run
-npm run verify-db         # checks connectivity and migrations 004/005/006 without printing secrets
+npm run verify-db         # checks connectivity and migrations 004-008 without printing secrets
 npm start                 # Plumbline API on :8080
 ```
 

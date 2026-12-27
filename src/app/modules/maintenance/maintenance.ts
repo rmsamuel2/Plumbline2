@@ -637,8 +637,8 @@ async function openUserWorkflows(user) {
 
 function roleSelect(user, isSelf) {
   var select = node("select", "maintenanceRoleSelect");
-  ["user", "analyst", "superuser"].forEach(function (type) {
-    var option = node("option", "", type === "superuser" ? "Superuser" : (type === "analyst" ? "Analyst" : "User"));
+  ["user", "collaborator", "analyst", "superuser"].forEach(function (type) {
+    var option = node("option", "", type.charAt(0).toUpperCase() + type.slice(1));
     option.value = type;
     option.selected = user.userType === type;
     select.appendChild(option);
