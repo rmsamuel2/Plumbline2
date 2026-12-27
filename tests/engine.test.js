@@ -1,7 +1,7 @@
 // node --test tests/      (no packages needed)
 "use strict";
 const test = require("node:test"), assert = require("node:assert/strict");
-const { E, M, core, workflows, convert, eventNames, ui } = require("./load.js");
+const { E, M, core, workflows, convert, eventNames, workspace } = require("./load.js");
 
 /* ---- independent oracles: plain definitions, sharing no code with the engine ---- */
 const sig = (w, q) => { const s = w.states.find((x) => x.id === q); return s.accept ? "A" : s.reject ? "R" : "N"; };
@@ -197,10 +197,7 @@ test("the drawn name appears in the validation list; the examples need no renami
 });
 
 test("sync back to the editor keeps every repeated arrow and its guard", () => {
-  const cut = (a, b) => ui.slice(ui.indexOf(a), ui.indexOf(b, ui.indexOf(a)));
-  const { back, align } = new Function("PAD", "COLW", "ROWH", "GRID", "const clone = (x) => JSON.parse(JSON.stringify(x));" +
-    cut("function normalise(w)", "function autoLayout(") + cut("function editorNum(v)", "function importEditorData(") + cut("function editorWorkflowIdMap(", "function editorBuildBuckets(") +
-    cut("function studioDocToEditorData(", "function pushStudioToEditor(") + ";return { back: studioDocToEditorData, align: realignEventNames }")(40, 200, 80, 10);
+  const { studioDocToEditorData: back, realignEventNames: align } = workspace;
   const src = drawing([["A", "x", "B"], ["A", "x", "C"], ["A", "x", "D"], ["D", "y", "A"]]), u = convert(src);
   const d = { wf: u.workflow, editorData: src, cost: {}, time: {}, owner: {}, stage: {}, branch: { ...u.cost.branchProb, "A::x_2": 0.7 } };
   const seen = (x) => x.transitions.map((t) => [t.event_name, t.to_state_key, t.guard_condition]);
